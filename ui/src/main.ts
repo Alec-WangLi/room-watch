@@ -1,5 +1,6 @@
 import './style.css';
 import { convertFileSrc, invoke } from '@tauri-apps/api/core';
+import { getCurrentWindow, type Window as TauriWindow } from '@tauri-apps/api/window';
 
 // ---------------------------------------------------------------- types
 
@@ -2841,8 +2842,71 @@ function initEvents(): void {
   });
 }
 
+// ---------------------------------------------------------------- 自绘标题栏（F6-A）
+// 顶栏拖拽/双击最大化由 data-tauri-drag-region 内建脚本（tauri drag.js）处理：
+// 该脚本在 mousedown(detail=2) 时直接 invoke internal_toggle_maximize（core:window:default 已含），
+// 这里**不再**额外绑定 dblclick，避免同一次双击被切换两次而抵消。
+
+function initTitlebar(): void {
+  let win: TauriWindow;
+  try {
+    win = getCurrentWindow();
+  } catch {
+    return; // 非 Tauri 环境（浏览器预览）：不报错、不阻断初始化
+  }
+  const minBtn = document.getElementById('win-min');
+  const maxBtn = document.getElementById('win-max');
+  const closeBtn = document.getElementById('win-close');
+
+  const call = (fn: () => Promise<unknown>): void => {
+    try {
+      void fn().catch(() => {
+        /* 权限缺失 / 非 Tauri 环境：静默忽略，不阻断界面 */
+      });
+    } catch {
+      /* ignore */
+    }
+  };
+
+  const syncMax = (): void => {
+    if (!maxBtn) return;
+    try {
+      void win
+        .isMaximized()
+        .then((m) => {
+          maxBtn.classList.toggle('is-max', !!m);
+          maxBtn.title = m ? '还原' : '最大化';
+          maxBtn.setAttribute('aria-label', m ? '还原窗口' : '最大化窗口');
+        })
+        .catch(() => {});
+    } catch {
+      /* ignore */
+    }
+  };
+
+  minBtn?.addEventListener('click', () => call(() => win.minimize()));
+  maxBtn?.addEventListener('click', () => {
+    call(() => win.toggleMaximize());
+    window.setTimeout(syncMax, 120);
+  });
+  closeBtn?.addEventListener('click', () => call(() => win.close()));
+
+  syncMax();
+  try {
+    void win
+      .onResized(() => syncMax())
+      .then((unlisten) => {
+        window.addEventListener('beforeunload', () => void unlisten());
+      })
+      .catch(() => {});
+  } catch {
+    /* ignore */
+  }
+}
+
 function init(): void {
   initTheme();
+  initTitlebar();
   initEvents();
   void initialLoad();
 }

@@ -12,6 +12,49 @@
 </head>
 <body>
 <div class="app">
+  <!-- ================= 自绘标题栏（F6-A：Tauri decorations:false） ================= -->
+  <header class="titlebar" data-tauri-drag-region>
+    <div class="titlebar-brand" data-tauri-drag-region>
+      <svg class="tb-logo" viewBox="0 0 1024 1024" aria-hidden="true" data-tauri-drag-region>
+        <defs>
+          <linearGradient id="tb-bg" x1="0" y1="0" x2="1" y2="1">
+            <stop offset="0" stop-color="#243651"/>
+            <stop offset="0.52" stop-color="#0E1828"/>
+            <stop offset="1" stop-color="#070C14"/>
+          </linearGradient>
+          <linearGradient id="tb-ring" x1="0.12" y1="0.05" x2="0.88" y2="0.95">
+            <stop offset="0" stop-color="#A6DEFF"/>
+            <stop offset="0.42" stop-color="#2F95FF"/>
+            <stop offset="1" stop-color="#0A44C8"/>
+          </linearGradient>
+          <clipPath id="tb-sq"><rect x="56" y="56" width="912" height="912" rx="224"/></clipPath>
+        </defs>
+        <g clip-path="url(#tb-sq)">
+          <rect x="56" y="56" width="912" height="912" fill="url(#tb-bg)"/>
+        </g>
+        <circle cx="512" cy="512" r="252" fill="none" stroke="url(#tb-ring)" stroke-width="74"/>
+        <circle cx="512" cy="512" r="96" fill="none" stroke="url(#tb-ring)" stroke-width="38"/>
+        <circle cx="512" cy="512" r="40" fill="#BFE6FF"/>
+        <circle cx="782" cy="242" r="80" fill="#0B1422"/>
+        <circle cx="782" cy="242" r="56" fill="#FF5E4A"/>
+      </svg>
+      <span id="win-title" data-tauri-drag-region>room-watch</span>
+    </div>
+    <div class="titlebar-actions">
+      <button class="win-btn" id="win-min" type="button" aria-label="最小化窗口" title="最小化">
+        <svg width="11" height="11" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" aria-hidden="true"><path d="M2 6h8"/></svg>
+      </button>
+      <button class="win-btn" id="win-max" type="button" aria-label="最大化窗口" title="最大化">
+        <svg class="ic-max" width="11" height="11" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true"><rect x="2" y="2" width="8" height="8" rx="1"/></svg>
+        <svg class="ic-restore" width="11" height="11" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round" aria-hidden="true"><rect x="1.6" y="4" width="6.4" height="6.4" rx="1"/><path d="M4.2 4V2.6a1 1 0 0 1 1-1h4.2a1 1 0 0 1 1 1V7a1 1 0 0 1-1 1H9"/></svg>
+      </button>
+      <button class="win-btn close" id="win-close" type="button" aria-label="关闭窗口" title="关闭">
+        <svg width="11" height="11" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" aria-hidden="true"><path d="M2.8 2.8l6.4 6.4M9.2 2.8l-6.4 6.4"/></svg>
+      </button>
+    </div>
+  </header>
+
+  <div class="app-body">
   <!-- ================= Sidebar ================= -->
   <aside class="sidebar">
     <div class="brand">
@@ -118,6 +161,7 @@
       <section class="view" id="view-settings"></section>
     </div>
   </main>
+  </div>
 </div>
 
 <!-- Media modal -->
