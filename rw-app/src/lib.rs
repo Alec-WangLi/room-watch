@@ -15,6 +15,8 @@ use serde_yaml::Value;
 use rw_core::{load_config_with_root, AppConfig, DataPaths};
 use rw_vision::{ClusterConfig, Embedding, PersonKind, StrangerIndex, TemplateStore, EMBED_DIM};
 
+pub mod updater;
+
 pub const MAX_REPS: usize = 8;
 /// 追加模板时与该身份已有模板的余弦去重阈值（≥ 视为同一张脸，跳过）
 pub const TEMPLATE_DEDUP_COS: f32 = 0.95;
@@ -39,6 +41,8 @@ pub struct AppState {
     pub paths: DataPaths,
     pub version: String,
     pub tool_dir: PathBuf,
+    /// F7-B2 应用内更新下载进度（前端轮询 get_update_progress）
+    pub update_progress: updater::SharedProgress,
 }
 
 impl AppState {
@@ -49,7 +53,14 @@ impl AppState {
             .ok()
             .and_then(|p| p.parent().map(|d| d.to_path_buf()))
             .unwrap_or_else(|| PathBuf::from("."));
-        Self { root, config_path, paths, version: env!("CARGO_PKG_VERSION").to_string(), tool_dir }
+        Self {
+            root,
+            config_path,
+            paths,
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            tool_dir,
+            update_progress: updater::new_progress(),
+        }
     }
 
     pub fn with_tool_dir(mut self, dir: PathBuf) -> Self {
@@ -324,6 +335,8 @@ pub struct StatusPayload {
     pub recording: Option<bool>,
     pub note: Option<String>,
     pub recent_events: Vec<AgentRecentEvent>,
+    /// F7-B2：`<root>/var/state/desired_state.json` 的 desired（用户期望监控开启）
+    pub desired_running: bool,
 }
 
 impl StatusPayload {
@@ -347,6 +360,7 @@ impl StatusPayload {
             recording: None,
             note: None,
             recent_events: Vec::new(),
+            desired_running: false,
         }
     }
 }
@@ -372,13 +386,26 @@ impl From<AgentStatus> for StatusPayload {
             recording: s.recording,
             note: s.note,
             recent_events: s.recent_events,
+            desired_running: false,
         }
     }
 }
 
+/// 读 `<root>/var/state/desired_state.json` 的 `desired`（缺失 / 损坏 → false）。
+pub fn read_desired_running(root: &Path) -> bool {
+    let path = root.join("var").join("state").join("desired_state.json");
+    fs::read_to_string(path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+        .and_then(|v| v.get("desired").and_then(|d| d.as_bool()))
+        .unwrap_or(false)
+}
+
 pub fn run_status(state: &AppState) -> StatusPayload {
     let Some(cli) = resolve_tool(state, "rw-agent-cli.exe") else {
-        return StatusPayload::err("未找到 rw-agent-cli.exe（应与 rw-app 位于同一目录）".into());
+        let mut p = StatusPayload::err("未找到 rw-agent-cli.exe（应与 rw-app 位于同一目录）".into());
+        p.desired_running = read_desired_running(&state.root);
+        return p;
     };
     let args: Vec<String> = vec![
         "status".into(),
@@ -386,23 +413,26 @@ pub fn run_status(state: &AppState) -> StatusPayload {
         "--root".into(),
         state.root.to_string_lossy().to_string(),
     ];
-    match run_tool(&cli, &args, Duration::from_secs(10)) {
+    let mut payload = match run_tool(&cli, &args, Duration::from_secs(10)) {
         Ok(out) => {
             let txt = out.stdout.trim();
             if txt.is_empty() {
-                return StatusPayload::err(format!(
+                StatusPayload::err(format!(
                     "rw-agent-cli 无输出（exit={}）：{}",
                     out.code,
                     out.stderr.trim()
-                ));
-            }
-            match serde_json::from_str::<AgentStatus>(txt) {
-                Ok(st) => StatusPayload::from(st),
-                Err(e) => StatusPayload::err(format!("agent 状态输出无法解析：{e}")),
+                ))
+            } else {
+                match serde_json::from_str::<AgentStatus>(txt) {
+                    Ok(st) => StatusPayload::from(st),
+                    Err(e) => StatusPayload::err(format!("agent 状态输出无法解析：{e}")),
+                }
             }
         }
         Err(e) => StatusPayload::err(e),
-    }
+    };
+    payload.desired_running = read_desired_running(&state.root);
+    payload
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1307,6 +1337,24 @@ pub struct WebhookSettings {
     pub url_masked: String,
     pub url_set: bool,
     pub events: bool,
+    pub digest: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WxPusherSettings {
+    pub app_token_masked: String,
+    pub app_token_set: bool,
+    pub uid: String,
+    pub events: bool,
+    pub digest: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ServerChanSettings {
+    pub sendkey_masked: String,
+    pub sendkey_set: bool,
+    pub events: bool,
+    pub digest: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1315,6 +1363,8 @@ pub struct NotifySettings {
     pub channels: Vec<String>,
     pub wecom_bot: WeComSettings,
     pub webhook: WebhookSettings,
+    pub wxpusher: WxPusherSettings,
+    pub serverchan: ServerChanSettings,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1362,6 +1412,63 @@ pub struct HeartbeatSettings {
     pub url_masked: String,
     pub url_set: bool,
     pub interval_minutes: u32,
+    /// F7-B2：本机监控的存活由 agent 心跳文件反映（常量 true，保留字段给前端卡片）
+    pub local_active: bool,
+    pub last_ping_ok: Option<bool>,
+    /// 最近一次真实外部心跳时间，格式 `YYYY-MM-DDTHH:MM:SSZ`（UTC ISO-8601）
+    pub last_ping_at: Option<String>,
+    pub last_ping_error: Option<String>,
+}
+
+/// `<root>/var/state/heartbeat_last.json`（rw-aux heartbeat 写入）。
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct HeartbeatLast {
+    #[serde(default)]
+    pub ok: bool,
+    #[serde(default)]
+    pub at_ms: i64,
+    #[serde(default)]
+    pub status: Option<u16>,
+    #[serde(default)]
+    pub elapsed_ms: u64,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+/// 读最近一次外部心跳记录；缺失 / 损坏 → None。
+pub fn read_heartbeat_last(root: &Path) -> Option<HeartbeatLast> {
+    let path = root.join("var").join("state").join("heartbeat_last.json");
+    let txt = fs::read_to_string(path).ok()?;
+    serde_json::from_str::<HeartbeatLast>(&txt).ok()
+}
+
+/// 把 Unix 毫秒转成 UTC ISO-8601 `YYYY-MM-DDTHH:MM:SSZ`。
+pub fn format_utc_ms(ms: i64) -> String {
+    let secs = ms.div_euclid(1000);
+    let days = secs.div_euclid(86_400);
+    let sod = secs.rem_euclid(86_400);
+    let (hh, mm, ss) = (sod / 3600, (sod % 3600) / 60, sod % 60);
+    // Howard Hinnant civil_from_days
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+    format!("{year:04}-{m:02}-{d:02}T{hh:02}:{mm:02}:{ss:02}Z")
+}
+
+/// 密钥类（app_token / sendkey）掩码：只留 `***` + 字符数，绝不回显原文。
+pub fn mask_secret(raw: &str) -> String {
+    let t = raw.trim();
+    if t.is_empty() {
+        return String::new();
+    }
+    format!("***（{} 字符）", t.chars().count())
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1386,6 +1493,76 @@ pub fn read_ui_onboarded(state: &AppState) -> bool {
         }
     }
     onb
+}
+
+/// 读取 `ui.<key>`（main config + config.local 深合并；缺省 None）。
+pub fn read_ui_bool(state: &AppState, key: &str) -> Option<bool> {
+    let mut val = None;
+    if let Ok(doc) = rw_core::config::read_yaml_doc(&state.config_path) {
+        val = doc.get("ui").and_then(|u| u.get(key)).and_then(|b| b.as_bool());
+    }
+    let local = local_config_path(state);
+    if local.is_file() {
+        if let Ok(txt) = fs::read_to_string(&local) {
+            if let Ok(v) = serde_yaml::from_str::<Value>(&txt) {
+                if let Some(b) = v.get("ui").and_then(|u| u.get(key)).and_then(|b| b.as_bool()) {
+                    val = Some(b);
+                }
+            }
+        }
+    }
+    val
+}
+
+/// `ui.autostart_initialized`：是否已经处理过「首次运行默认开启自启」（缺省 false）。
+pub fn read_ui_autostart_initialized(state: &AppState) -> bool {
+    read_ui_bool(state, "autostart_initialized").unwrap_or(false)
+}
+
+fn local_config_path(state: &AppState) -> PathBuf {
+    state
+        .config_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+        .join(rw_core::config::LOCAL_NAME)
+}
+
+/// 只往 `config.local.yaml` 写一个 YAML 叶子键（保留其它键；先写 tmp 再 rename）。
+pub fn write_local_yaml_leaf(state: &AppState, path: &[&str], leaf: Value) -> Result<(), String> {
+    let local = local_config_path(state);
+    let old = if local.is_file() { fs::read(&local).ok() } else { None };
+    let mut doc = match &old {
+        Some(bytes) => {
+            let s = String::from_utf8_lossy(bytes).to_string();
+            if s.trim().is_empty() {
+                Value::Mapping(serde_yaml::Mapping::new())
+            } else {
+                serde_yaml::from_str::<Value>(&s).map_err(|e| format!("解析现有 config.local.yaml 失败：{e}"))?
+            }
+        }
+        None => Value::Mapping(serde_yaml::Mapping::new()),
+    };
+    if doc.is_null() {
+        doc = Value::Mapping(serde_yaml::Mapping::new());
+    }
+    set_yaml_leaf(&mut doc, path, leaf)?;
+    let yaml = format!(
+        "# room-watch 本机覆盖（设置页 / CLI 维护，只包含改动过的键）\n{}",
+        serde_yaml::to_string(&doc).map_err(|e| format!("序列化本地配置失败：{e}"))?
+    );
+    if let Some(parent) = local.parent() {
+        if !parent.as_os_str().is_empty() {
+            let _ = fs::create_dir_all(parent);
+        }
+    }
+    let tmp = local.with_extension("yaml.tmp");
+    fs::write(&tmp, &yaml).map_err(|e| format!("写入临时配置失败：{e}"))?;
+    if fs::rename(&tmp, &local).is_err() {
+        let _ = fs::remove_file(&tmp);
+        fs::write(&local, &yaml).map_err(|e| format!("写入本地配置失败：{e}"))?;
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1514,7 +1691,11 @@ pub fn get_settings_impl(state: &AppState) -> Result<MaskedSettings, String> {
     let channels = rw_core::config::effective_channels(&cfg.notify);
     let webhook = cfg.notify.wecom_bot.webhook.trim().to_string();
     let wh_url = cfg.notify.webhook.url.trim().to_string();
+    let wx_token = cfg.notify.wxpusher.app_token.trim().to_string();
+    let wx_uid = cfg.notify.wxpusher.uid.trim().to_string();
+    let sc_sendkey = cfg.notify.serverchan.sendkey.trim().to_string();
     let hb_url = cfg.monitor.heartbeat_url.trim().to_string();
+    let hb_last = read_heartbeat_last(&state.root);
     let cam_source = y_str(cfg.camera.as_ref(), "source", "").trim().to_string();
     let cam_source = if cam_source.is_empty() || cam_source == "null" {
         None
@@ -1540,6 +1721,20 @@ pub fn get_settings_impl(state: &AppState) -> Result<MaskedSettings, String> {
                 url_masked: mask_url(&wh_url),
                 url_set: !wh_url.is_empty(),
                 events: cfg.notify.webhook.events,
+                digest: cfg.notify.webhook.digest,
+            },
+            wxpusher: WxPusherSettings {
+                app_token_masked: mask_secret(&wx_token),
+                app_token_set: !wx_token.is_empty(),
+                uid: wx_uid,
+                events: cfg.notify.wxpusher.events,
+                digest: cfg.notify.wxpusher.digest,
+            },
+            serverchan: ServerChanSettings {
+                sendkey_masked: mask_secret(&sc_sendkey),
+                sendkey_set: !sc_sendkey.is_empty(),
+                events: cfg.notify.serverchan.events,
+                digest: cfg.notify.serverchan.digest,
             },
         },
         camera: CameraSettings { index: y_u64(cfg.camera.as_ref(), "index", 0) as u32, source: cam_source },
@@ -1567,6 +1762,10 @@ pub fn get_settings_impl(state: &AppState) -> Result<MaskedSettings, String> {
             url_masked: mask_url(&hb_url),
             url_set: !hb_url.is_empty(),
             interval_minutes: y_u64(cfg.heartbeat.as_ref(), "interval_minutes", 30) as u32,
+            local_active: true,
+            last_ping_ok: hb_last.as_ref().map(|h| h.ok),
+            last_ping_at: hb_last.as_ref().map(|h| format_utc_ms(h.at_ms)),
+            last_ping_error: hb_last.as_ref().and_then(|h| h.error.clone()),
         },
         ui: UiSettings { onboarded: read_ui_onboarded(state) },
     })
@@ -1579,6 +1778,18 @@ pub struct SettingsPatch {
     pub notify_wecom_send_video: Option<bool>,
     pub notify_wecom_events: Option<bool>,
     pub notify_channel: Option<String>,
+    // F7-B2 多渠道通知
+    pub notify_channels: Option<Vec<String>>,
+    pub notify_webhook_url: Option<String>,
+    pub notify_webhook_events: Option<bool>,
+    pub notify_webhook_digest: Option<bool>,
+    pub notify_wxpusher_app_token: Option<String>,
+    pub notify_wxpusher_uid: Option<String>,
+    pub notify_wxpusher_events: Option<bool>,
+    pub notify_wxpusher_digest: Option<bool>,
+    pub notify_serverchan_sendkey: Option<String>,
+    pub notify_serverchan_events: Option<bool>,
+    pub notify_serverchan_digest: Option<bool>,
     pub camera_index: Option<u32>,
     pub camera_source: Option<String>,
     pub snapshot_keep_days: Option<u32>,
@@ -1635,6 +1846,20 @@ fn validate_http_url(t: &str, what: &str, max_len: usize) -> Result<(), String> 
     Ok(())
 }
 
+/// 令牌类凭据（app_token / sendkey）：不能含空白或控制字符。
+fn validate_secret_like(t: &str, what: &str, max_len: usize) -> Result<(), String> {
+    if t.is_empty() {
+        return Err(format!("{what}不能为空"));
+    }
+    if t.chars().count() > max_len {
+        return Err(format!("{what}过长（最多 {max_len} 字符）"));
+    }
+    if t.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err(format!("{what}不能包含空白或控制字符"));
+    }
+    Ok(())
+}
+
 fn build_patch_updates(patch: &SettingsPatch) -> Result<Vec<(Vec<&'static str>, Value)>, String> {
     let mut out: Vec<(Vec<&'static str>, Value)> = Vec::new();
     if let Some(v) = &patch.notify_wecom_webhook {
@@ -1650,12 +1875,74 @@ fn build_patch_updates(patch: &SettingsPatch) -> Result<Vec<(Vec<&'static str>, 
     if let Some(v) = patch.notify_wecom_events {
         out.push((vec!["notify", "wecom_bot", "events"], Value::Bool(v)));
     }
-    if let Some(v) = &patch.notify_channel {
+    if let Some(v) = &patch.notify_channels {
+        let mut list: Vec<String> = Vec::new();
+        for item in v {
+            let t = item.trim().to_ascii_lowercase();
+            if !matches!(t.as_str(), "wecom_bot" | "webhook" | "wxpusher" | "serverchan") {
+                return Err(format!("不支持的推送渠道：{t}"));
+            }
+            if !list.contains(&t) {
+                list.push(t);
+            }
+        }
+        let first = list.first().cloned().unwrap_or_else(|| "none".to_string());
+        out.push((vec!["notify", "channels"], Value::Sequence(list.into_iter().map(Value::String).collect())));
+        out.push((vec!["notify", "channel"], Value::String(first)));
+    } else if let Some(v) = &patch.notify_channel {
         let t = v.trim().to_ascii_lowercase();
         if !matches!(t.as_str(), "wecom_bot" | "webhook" | "wxpusher" | "serverchan" | "none") {
             return Err(format!("不支持的推送渠道：{t}"));
         }
         out.push((vec!["notify", "channel"], Value::String(t)));
+        // 旧单渠道字段：清掉 channels，让 effective_channels 回退到 channel
+        out.push((vec!["notify", "channels"], Value::Null));
+    }
+    if let Some(v) = &patch.notify_webhook_url {
+        if !is_credential_placeholder(v) {
+            let t = v.trim();
+            validate_http_url(t, "Webhook 地址", 2048)?;
+            out.push((vec!["notify", "webhook", "url"], Value::String(t.to_string())));
+        }
+    }
+    if let Some(v) = patch.notify_webhook_events {
+        out.push((vec!["notify", "webhook", "events"], Value::Bool(v)));
+    }
+    if let Some(v) = patch.notify_webhook_digest {
+        out.push((vec!["notify", "webhook", "digest"], Value::Bool(v)));
+    }
+    if let Some(v) = &patch.notify_wxpusher_app_token {
+        if !is_credential_placeholder(v) {
+            let t = v.trim();
+            validate_secret_like(t, "WxPusher app_token", 512)?;
+            out.push((vec!["notify", "wxpusher", "app_token"], Value::String(t.to_string())));
+        }
+    }
+    if let Some(v) = &patch.notify_wxpusher_uid {
+        let t = v.trim();
+        if t.chars().count() > 256 || t.chars().any(|c| c.is_control()) {
+            return Err("WxPusher uid 不合法（最多 256 字符且不能含控制字符）".into());
+        }
+        out.push((vec!["notify", "wxpusher", "uid"], Value::String(t.to_string())));
+    }
+    if let Some(v) = patch.notify_wxpusher_events {
+        out.push((vec!["notify", "wxpusher", "events"], Value::Bool(v)));
+    }
+    if let Some(v) = patch.notify_wxpusher_digest {
+        out.push((vec!["notify", "wxpusher", "digest"], Value::Bool(v)));
+    }
+    if let Some(v) = &patch.notify_serverchan_sendkey {
+        if !is_credential_placeholder(v) {
+            let t = v.trim();
+            validate_secret_like(t, "Server酱 sendkey", 512)?;
+            out.push((vec!["notify", "serverchan", "sendkey"], Value::String(t.to_string())));
+        }
+    }
+    if let Some(v) = patch.notify_serverchan_events {
+        out.push((vec!["notify", "serverchan", "events"], Value::Bool(v)));
+    }
+    if let Some(v) = patch.notify_serverchan_digest {
+        out.push((vec!["notify", "serverchan", "digest"], Value::Bool(v)));
     }
     if let Some(v) = patch.camera_index {
         if v > 64 {
@@ -2010,15 +2297,36 @@ pub fn notify_test_args(config: &str, root: &str, channel: &str, send: bool) -> 
     args
 }
 
-pub fn autostart_args(mode: Option<bool>) -> Vec<String> {
+pub fn autostart_args(mode: Option<bool>, command: Option<&str>) -> Vec<String> {
     let mut args: Vec<String> = vec!["autostart".into()];
     match mode {
-        Some(true) => args.push("--enable".into()),
+        Some(true) => {
+            args.push("--enable".into());
+            if let Some(cmd) = command {
+                if !cmd.trim().is_empty() {
+                    args.push("--command".into());
+                    args.push(cmd.to_string());
+                }
+            }
+        }
         Some(false) => args.push("--disable".into()),
         None => args.push("--status".into()),
     }
     args.push("--json".into());
     args
+}
+
+/// 自启/看门狗拉起监控用的命令行：
+/// `"<tool_dir>\rw-agent-cli.exe" start --if-desired --root "<root>" --config "<config_path>"`。
+/// `--if-desired` 保证用户手动停止监控（desired=false）后看门狗不会把它拉起来。
+pub fn build_autostart_command(tool_dir: &Path, root: &Path, config: &Path) -> String {
+    let exe = tool_dir.join("rw-agent-cli.exe");
+    format!(
+        "\"{}\" start --if-desired --root \"{}\" --config \"{}\"",
+        exe.to_string_lossy().replace('/', "\\"),
+        root.to_string_lossy().replace('/', "\\"),
+        config.to_string_lossy().replace('/', "\\")
+    )
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -2092,13 +2400,13 @@ pub struct NotifyTestResult {
 
 pub fn test_notify_impl(state: &AppState, channel: &str, send: bool) -> NotifyTestResult {
     let channel = if channel.trim().is_empty() { "wecom_bot".to_string() } else { channel.trim().to_ascii_lowercase() };
-    if channel.len() > 32 || !channel.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+    if !matches!(channel.as_str(), "wecom_bot" | "webhook" | "wxpusher" | "serverchan" | "none") {
         return NotifyTestResult {
             ok: false,
             channel,
             sent: send,
             output: String::new(),
-            error: Some("渠道名不合法".into()),
+            error: Some("不支持的推送渠道（可用：wecom_bot / webhook / wxpusher / serverchan / none）".into()),
         };
     }
     let Some(exe) = resolve_tool(state, "rw-core-cli.exe") else {
@@ -2140,6 +2448,10 @@ pub struct AutostartResult {
     pub command: Option<String>,
     pub message: String,
     pub error: Option<String>,
+    // F7-B1/B2 看门狗计划任务字段（rw-aux-cli 透传）
+    pub watchdog_enabled: Option<bool>,
+    pub watchdog_task: Option<String>,
+    pub watchdog_error: Option<String>,
 }
 
 pub fn parse_autostart_json(text: &str) -> Result<AutostartResult, String> {
@@ -2173,10 +2485,13 @@ pub fn parse_autostart_json(text: &str) -> Result<AutostartResult, String> {
         command: v.get("command").and_then(|x| x.as_str()).filter(|s| !s.is_empty()).map(|s| s.to_string()),
         message,
         error: if ok { None } else { v.get("error").and_then(|x| x.as_str()).map(|s| s.to_string()) },
+        watchdog_enabled: v.get("watchdog_enabled").and_then(|x| x.as_bool()),
+        watchdog_task: v.get("watchdog_task").and_then(|x| x.as_str()).map(|s| s.to_string()),
+        watchdog_error: v.get("watchdog_error").and_then(|x| x.as_str()).map(|s| s.to_string()),
     })
 }
 
-fn autostart_call(state: &AppState, mode: Option<bool>) -> AutostartResult {
+fn autostart_call(state: &AppState, mode: Option<bool>, command: Option<&str>) -> AutostartResult {
     let Some(exe) = resolve_tool(state, "rw-aux-cli.exe") else {
         return AutostartResult {
             ok: false,
@@ -2185,7 +2500,7 @@ fn autostart_call(state: &AppState, mode: Option<bool>) -> AutostartResult {
             ..Default::default()
         };
     };
-    let args = autostart_args(mode);
+    let args = autostart_args(mode, command);
     match run_tool(&exe, &args, Duration::from_secs(10)) {
         Ok(o) => {
             if o.code == 0 {
@@ -2213,15 +2528,67 @@ fn autostart_call(state: &AppState, mode: Option<bool>) -> AutostartResult {
 }
 
 pub fn autostart_status_impl(state: &AppState) -> AutostartResult {
-    autostart_call(state, None)
+    autostart_call(state, None, None)
 }
 
+/// 用户显式开关自启：enable 时带 `--command`（含 `start --if-desired`）注册 Run + 看门狗任务；
+/// 成功后记录 `ui.autostart_initialized=true`（之后不再自动开启）。
 pub fn set_autostart_impl(state: &AppState, enable: bool) -> AutostartResult {
-    let mut r = autostart_call(state, Some(enable));
+    let cmd = if enable {
+        Some(build_autostart_command(&state.tool_dir, &state.root, &state.config_path))
+    } else {
+        None
+    };
+    let mut r = autostart_call(state, Some(enable), cmd.as_deref());
     if r.ok {
         r.enabled = enable;
+        if let Err(e) = write_local_yaml_leaf(state, &["ui", "autostart_initialized"], Value::Bool(true)) {
+            eprintln!("room-watch: 记录 ui.autostart_initialized 失败：{e}");
+        }
     }
     r
+}
+
+fn selftest_active() -> bool {
+    std::env::var_os("RW_UI_SELFTEST").is_some() || std::env::args().any(|a| a == "--selftest")
+}
+
+/// 首次运行默认开启自启 + 看门狗任务（main.rs setup 调用；selftest 跳过）。
+pub fn ensure_default_autostart(state: &AppState) {
+    ensure_default_autostart_inner(state, selftest_active());
+}
+
+/// 与 [`ensure_default_autostart`] 同逻辑，`skip=true` 时直接返回（便于单测）。
+/// 只在 `ui.autostart_initialized` 缺失/false 时执行一次；失败只 eprintln，不阻塞启动；
+/// 用户手动关过（已 true）就不再自动开。
+pub fn ensure_default_autostart_inner(state: &AppState, skip: bool) {
+    if skip {
+        return;
+    }
+    if read_ui_autostart_initialized(state) {
+        return;
+    }
+    let r = set_autostart_impl(state, true);
+    if !r.ok {
+        let msg = r.error.clone().unwrap_or_else(|| r.message.clone());
+        eprintln!("room-watch: 默认开启开机自启失败（忽略）：{msg}");
+    }
+    if let Err(e) = write_local_yaml_leaf(state, &["ui", "autostart_initialized"], Value::Bool(true)) {
+        eprintln!("room-watch: 写入 ui.autostart_initialized 失败：{e}");
+    }
+}
+
+/// 单实例互斥体名：`Local\room-watch-app-<root 路径 FNV-1a 64 位哈希>`。
+pub fn single_instance_mutex_name(root: &Path) -> String {
+    let norm = normalize_lexical(root).unwrap_or_else(|| root.to_path_buf());
+    let key = path_key(&norm);
+    let key = key.trim_end_matches('/');
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in key.as_bytes() {
+        h ^= *b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("Local\\room-watch-app-{h:016x}")
 }
 
 // ---------------------------------------------------------------- onboarding (F2a)
@@ -3217,9 +3584,13 @@ mod tests {
         let t = agent_stop_args("C:/root", "C:/root/config.yaml");
         assert_eq!(t[0], "stop");
         assert!(t.contains(&"--config".to_string()));
-        assert_eq!(autostart_args(None), vec!["autostart", "--status", "--json"]);
-        assert_eq!(autostart_args(Some(true)), vec!["autostart", "--enable", "--json"]);
-        assert_eq!(autostart_args(Some(false)), vec!["autostart", "--disable", "--json"]);
+        assert_eq!(autostart_args(None, None), vec!["autostart", "--status", "--json"]);
+        assert_eq!(autostart_args(Some(true), None), vec!["autostart", "--enable", "--json"]);
+        assert_eq!(autostart_args(Some(false), None), vec!["autostart", "--disable", "--json"]);
+        assert_eq!(
+            autostart_args(Some(true), Some("cmd x")),
+            vec!["autostart", "--enable", "--command", "cmd x", "--json"]
+        );
     }
 
     #[test]
@@ -3690,5 +4061,324 @@ mod tests {
         assert!(st.safe_state_media("").is_none());
         assert!(probe_camera_out_path(Path::new("D:/proj")).ends_with(Path::new("var/state/probe_camera.jpg")));
         assert!(enroll_shot_out_path(Path::new("D:/proj")).ends_with(Path::new("var/state/enroll_shot.jpg")));
+    }
+
+    // ---- F7-B2: 多渠道通知 / 期望状态 / 心跳摘要 / 自启 + 看门狗 / 单实例 ----
+
+    #[test]
+    fn mask_secret_hides_full_value() {
+        assert_eq!(mask_secret(""), "");
+        assert_eq!(mask_secret("   "), "");
+        let raw = "AT_abcdef1234567890SECRET";
+        let m = mask_secret(raw);
+        assert!(!m.contains("SECRET"), "{m}");
+        assert!(!m.contains("abcdef"), "{m}");
+        assert!(m.starts_with("***"), "{m}");
+        let short = mask_secret("ab");
+        assert!(!short.contains("ab"), "{short}");
+    }
+
+    #[test]
+    fn get_settings_exposes_all_notify_channels_and_masks_secrets() {
+        let root = temp_root("notify4ch");
+        fs::write(
+            root.join("config.yaml"),
+            "notify:\n  channel: webhook\n  channels: [webhook, wxpusher, serverchan]\n  wecom_bot:\n    webhook: 'https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=WECOMKEY999'\n    events: true\n  webhook:\n    url: 'https://hook.example.com/a/b?token=WHTOKEN888'\n    events: false\n    digest: false\n  wxpusher:\n    app_token: 'AT_wxpusher_SECRET_777'\n    uid: '  UID_ABC123  '\n    events: true\n    digest: false\n  serverchan:\n    sendkey: 'SCT_serverchan_SECRET_666'\n    events: false\n    digest: true\n",
+        )
+        .unwrap();
+        let st = AppState::new(root.clone());
+        let s = get_settings_impl(&st).unwrap();
+        assert_eq!(s.notify.channels, vec!["webhook", "wxpusher", "serverchan"]);
+        assert!(s.notify.webhook.url_set);
+        assert!(!s.notify.webhook.url_masked.contains("WHTOKEN888"));
+        assert!(!s.notify.webhook.events);
+        assert!(!s.notify.webhook.digest);
+        assert!(s.notify.wxpusher.app_token_set);
+        assert!(!s.notify.wxpusher.app_token_masked.contains("SECRET"), "{}", s.notify.wxpusher.app_token_masked);
+        assert!(!s.notify.wxpusher.app_token_masked.contains("AT_wxpusher"));
+        assert_eq!(s.notify.wxpusher.uid, "UID_ABC123");
+        assert!(s.notify.wxpusher.events);
+        assert!(!s.notify.wxpusher.digest);
+        assert!(s.notify.serverchan.sendkey_set);
+        assert!(!s.notify.serverchan.sendkey_masked.contains("SECRET"), "{}", s.notify.serverchan.sendkey_masked);
+        assert!(!s.notify.serverchan.events);
+        assert!(s.notify.serverchan.digest);
+        // 明文不得出现在序列化后的设置 JSON 里
+        let json = serde_json::to_string(&s).unwrap();
+        for secret in ["WECOMKEY999", "WHTOKEN888", "AT_wxpusher_SECRET_777", "SCT_serverchan_SECRET_666"] {
+            assert!(!json.contains(secret), "secret leaked: {secret}");
+        }
+        cleanup(&root);
+    }
+
+    #[test]
+    fn save_settings_channels_array_and_channel_fields() {
+        let root = fixture("notify-save");
+        let st = AppState::new(root.clone());
+        let patch = SettingsPatch {
+            notify_channels: Some(vec!["webhook".into(), "WxPusher".into(), "webhook".into(), " serverchan ".into()]),
+            notify_webhook_url: Some("https://hook.example.com/a/b?token=NEWWHTOKEN".into()),
+            notify_webhook_events: Some(false),
+            notify_webhook_digest: Some(false),
+            notify_wxpusher_app_token: Some("  AT_new_token_123456  ".into()),
+            notify_wxpusher_uid: Some("  UID_XYZ  ".into()),
+            notify_wxpusher_events: Some(false),
+            notify_wxpusher_digest: Some(false),
+            notify_serverchan_sendkey: Some("SCT_new_sendkey_98765".into()),
+            notify_serverchan_events: Some(false),
+            notify_serverchan_digest: Some(false),
+            ..Default::default()
+        };
+        let saved = save_settings_impl(&st, &patch).unwrap();
+        assert_eq!(saved.notify.channels, vec!["webhook", "wxpusher", "serverchan"], "去重保序");
+        assert_eq!(saved.notify.channel, "webhook", "旧 channel 字段取 first 向后兼容");
+        assert!(saved.notify.webhook.url_set);
+        assert!(!saved.notify.webhook.events && !saved.notify.webhook.digest);
+        assert!(saved.notify.wxpusher.app_token_set);
+        assert_eq!(saved.notify.wxpusher.uid, "UID_XYZ");
+        assert!(!saved.notify.wxpusher.events && !saved.notify.wxpusher.digest);
+        assert!(saved.notify.serverchan.sendkey_set);
+        assert!(!saved.notify.serverchan.events && !saved.notify.serverchan.digest);
+        let doc = serde_yaml::from_str::<Value>(&fs::read_to_string(root.join("config.local.yaml")).unwrap()).unwrap();
+        let chs: Vec<&str> = doc["notify"]["channels"].as_sequence().unwrap().iter().filter_map(|v| v.as_str()).collect();
+        assert_eq!(chs, vec!["webhook", "wxpusher", "serverchan"]);
+        assert_eq!(doc["notify"]["channel"].as_str(), Some("webhook"));
+        assert_eq!(doc["notify"]["webhook"]["url"].as_str(), Some("https://hook.example.com/a/b?token=NEWWHTOKEN"));
+        assert_eq!(doc["notify"]["wxpusher"]["uid"].as_str(), Some("UID_XYZ"));
+        assert_eq!(doc["notify"]["wxpusher"]["app_token"].as_str(), Some("AT_new_token_123456"));
+        assert_eq!(doc["notify"]["serverchan"]["sendkey"].as_str(), Some("SCT_new_sendkey_98765"));
+        assert_eq!(doc["notify"]["wxpusher"]["digest"].as_bool(), Some(false));
+        // 掩码占位值不得覆盖已有凭据
+        let _ = save_settings_impl(
+            &st,
+            &SettingsPatch {
+                notify_wxpusher_app_token: Some("***".into()),
+                notify_serverchan_sendkey: Some(" SCT_con*** ".into()),
+                notify_webhook_url: Some("".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let local = fs::read_to_string(root.join("config.local.yaml")).unwrap();
+        assert!(local.contains("AT_new_token_123456"), "{local}");
+        assert!(local.contains("SCT_new_sendkey_98765"), "{local}");
+        assert!(local.contains("NEWWHTOKEN"), "{local}");
+        cleanup(&root);
+    }
+
+    #[test]
+    fn save_settings_empty_channels_disables_and_legacy_channel_clears_channels() {
+        let root = fixture("notify-empty");
+        let st = AppState::new(root.clone());
+        let saved = save_settings_impl(&st, &SettingsPatch { notify_channels: Some(vec![]), ..Default::default() }).unwrap();
+        assert!(saved.notify.channels.is_empty(), "空数组 = 全禁");
+        assert_eq!(saved.notify.channel, "none");
+        let doc = serde_yaml::from_str::<Value>(&fs::read_to_string(root.join("config.local.yaml")).unwrap()).unwrap();
+        assert_eq!(doc["notify"]["channels"].as_sequence().map(|s| s.len()), Some(0));
+        assert_eq!(doc["notify"]["channel"].as_str(), Some("none"));
+        // 旧字段 notify_channel：写 channel 并清 channels，使 effective_channels 回退
+        let saved2 = save_settings_impl(&st, &SettingsPatch { notify_channel: Some("serverchan".into()), ..Default::default() }).unwrap();
+        assert_eq!(saved2.notify.channel, "serverchan");
+        assert_eq!(saved2.notify.channels, vec!["serverchan"]);
+        let doc2 = serde_yaml::from_str::<Value>(&fs::read_to_string(root.join("config.local.yaml")).unwrap()).unwrap();
+        assert!(doc2["notify"]["channels"].is_null(), "channels 应被清为 null：{:?}", doc2["notify"]["channels"]);
+        let cfg = load_config_with_root(&root.join("config.yaml"), Some(&root)).unwrap();
+        assert_eq!(rw_core::config::effective_channels(&cfg.notify), vec!["serverchan"]);
+        cleanup(&root);
+    }
+
+    #[test]
+    fn save_settings_rejects_invalid_notify_channels() {
+        let root = fixture("notify-bad");
+        let st = AppState::new(root.clone());
+        for bad in [vec!["sms".to_string()], vec!["wecom_bot".to_string(), "bogus".to_string()], vec!["none".to_string()]] {
+            let p = SettingsPatch { notify_channels: Some(bad.clone()), ..Default::default() };
+            assert!(save_settings_impl(&st, &p).is_err(), "should reject {bad:?}");
+        }
+        assert!(!root.join("config.local.yaml").exists());
+        // 非法凭据格式
+        let p = SettingsPatch { notify_wxpusher_app_token: Some("bad token".into()), ..Default::default() };
+        assert!(save_settings_impl(&st, &p).is_err());
+        let p = SettingsPatch { notify_serverchan_sendkey: Some("bad\nkey".into()), ..Default::default() };
+        assert!(save_settings_impl(&st, &p).is_err());
+        let p = SettingsPatch { notify_webhook_url: Some("ftp://nope".into()), ..Default::default() };
+        assert!(save_settings_impl(&st, &p).is_err());
+        assert!(!root.join("config.local.yaml").exists());
+        cleanup(&root);
+    }
+
+    #[test]
+    fn test_notify_channel_whitelist_covers_all_channels() {
+        let root = temp_root("notifytest");
+        let st = AppState::new(root.clone()).with_tool_dir(root.join("no-tools"));
+        for ch in ["wecom_bot", "webhook", "wxpusher", "serverchan", "none"] {
+            let r = test_notify_impl(&st, ch, false);
+            assert_eq!(r.channel, ch);
+            assert!(r.error.unwrap_or_default().contains("rw-core-cli"), "{ch} 应通过白名单校验");
+        }
+        let bad = test_notify_impl(&st, "sms", false);
+        assert!(!bad.ok);
+        let e = bad.error.unwrap_or_default();
+        assert!(e.contains("渠道"), "{e}");
+        cleanup(&root);
+    }
+
+    #[test]
+    fn status_desired_running_reads_desired_state_file() {
+        let root = temp_root("desired");
+        assert!(!read_desired_running(&root), "缺失 → false");
+        fs::create_dir_all(root.join("var/state")).unwrap();
+        fs::write(root.join("var/state/desired_state.json"), r#"{"desired":true,"updated_ms":1700000000000}"#).unwrap();
+        assert!(read_desired_running(&root));
+        fs::write(root.join("var/state/desired_state.json"), "{not json").unwrap();
+        assert!(!read_desired_running(&root), "损坏 → false");
+        let p = StatusPayload::from(AgentStatus::default());
+        assert!(!p.desired_running);
+        let payload = serde_json::to_string(&p).unwrap();
+        assert!(payload.contains("\"desired_running\":false"), "{payload}");
+        cleanup(&root);
+    }
+
+    #[test]
+    fn heartbeat_settings_include_local_activity_and_last_ping() {
+        let root = fixture("hb");
+        let st = AppState::new(root.clone());
+        let s = get_settings_impl(&st).unwrap();
+        assert!(s.heartbeat.local_active);
+        assert_eq!(s.heartbeat.last_ping_ok, None);
+        assert_eq!(s.heartbeat.last_ping_at, None);
+        assert_eq!(s.heartbeat.last_ping_error, None);
+        fs::create_dir_all(root.join("var/state")).unwrap();
+        fs::write(
+            root.join("var/state/heartbeat_last.json"),
+            r#"{"ok":true,"at_ms":1700000000000,"status":200,"elapsed_ms":120,"error":null}"#,
+        )
+        .unwrap();
+        let s2 = get_settings_impl(&st).unwrap();
+        assert_eq!(s2.heartbeat.last_ping_ok, Some(true));
+        assert_eq!(s2.heartbeat.last_ping_at.as_deref(), Some("2023-11-14T22:13:20Z"));
+        assert_eq!(s2.heartbeat.last_ping_error, None);
+        assert!(s2.heartbeat.local_active);
+        fs::write(
+            root.join("var/state/heartbeat_last.json"),
+            r#"{"ok":false,"at_ms":1700000060000,"status":null,"elapsed_ms":10000,"error":"timeout"}"#,
+        )
+        .unwrap();
+        let s3 = get_settings_impl(&st).unwrap();
+        assert_eq!(s3.heartbeat.last_ping_ok, Some(false));
+        assert_eq!(s3.heartbeat.last_ping_error.as_deref(), Some("timeout"));
+        assert_eq!(s3.heartbeat.last_ping_at.as_deref(), Some("2023-11-14T22:14:20Z"));
+        // 损坏文件不报错
+        fs::write(root.join("var/state/heartbeat_last.json"), "oops").unwrap();
+        let s4 = get_settings_impl(&st).unwrap();
+        assert_eq!(s4.heartbeat.last_ping_ok, None);
+        cleanup(&root);
+    }
+
+    #[test]
+    fn format_utc_ms_renders_iso_utc() {
+        assert_eq!(format_utc_ms(0), "1970-01-01T00:00:00Z");
+        assert_eq!(format_utc_ms(1700000000000), "2023-11-14T22:13:20Z");
+        assert_eq!(format_utc_ms(1_700_000_000_999), "2023-11-14T22:13:20Z");
+    }
+
+    #[test]
+    fn autostart_command_quotes_paths_and_uses_if_desired() {
+        let cmd = build_autostart_command(
+            Path::new("C:/Program Files/room-watch"),
+            Path::new("C:/Users/Alice/App Data/room-watch"),
+            Path::new("C:/Users/Alice/App Data/room-watch/config.yaml"),
+        );
+        assert_eq!(
+            cmd,
+            "\"C:\\Program Files\\room-watch\\rw-agent-cli.exe\" start --if-desired --root \"C:\\Users\\Alice\\App Data\\room-watch\" --config \"C:\\Users\\Alice\\App Data\\room-watch\\config.yaml\""
+        );
+        let args = autostart_args(Some(true), Some(&cmd));
+        assert_eq!(args[0], "autostart");
+        assert!(args.contains(&"--enable".to_string()));
+        let i = args.iter().position(|a| a == "--command").expect("--command");
+        assert_eq!(args[i + 1], cmd);
+        assert_eq!(args.last().map(|s| s.as_str()), Some("--json"));
+        let dis = autostart_args(Some(false), None);
+        assert_eq!(dis, vec!["autostart", "--disable", "--json"]);
+        let stt = autostart_args(None, None);
+        assert_eq!(stt, vec!["autostart", "--status", "--json"]);
+    }
+
+    #[test]
+    fn parse_autostart_json_passes_watchdog_fields() {
+        let r = parse_autostart_json(
+            r#"{"ok":true,"enabled":true,"key":"HKCU\\Run","value_name":"room-watch","command":"x","watchdog_enabled":true,"watchdog_task":"room-watch-watchdog","watchdog_error":null}"#,
+        )
+        .unwrap();
+        assert!(r.ok && r.enabled);
+        assert_eq!(r.watchdog_enabled, Some(true));
+        assert_eq!(r.watchdog_task.as_deref(), Some("room-watch-watchdog"));
+        assert_eq!(r.watchdog_error, None);
+        let r2 = parse_autostart_json(
+            r#"{"ok":true,"enabled":true,"watchdog_enabled":false,"watchdog_task":"room-watch-watchdog","watchdog_error":"schtasks denied"}"#,
+        )
+        .unwrap();
+        assert_eq!(r2.watchdog_enabled, Some(false));
+        assert_eq!(r2.watchdog_error.as_deref(), Some("schtasks denied"));
+        let r3 = parse_autostart_json(r#"{"ok":true,"enabled":false}"#).unwrap();
+        assert_eq!(r3.watchdog_enabled, None);
+        // 失败时也不丢看门狗字段
+        let r4 = parse_autostart_json(
+            r#"{"ok":true,"action":"enable","enabled":true,"watchdog_enabled":false,"watchdog_error":"task create failed"}"#,
+        )
+        .unwrap();
+        assert!(r4.ok);
+        assert_eq!(r4.watchdog_error.as_deref(), Some("task create failed"));
+    }
+
+    #[test]
+    fn write_local_yaml_leaf_preserves_other_keys_and_ensure_default_autostart() {
+        let root = fixture("autostart-init");
+        let st = AppState::new(root.clone()).with_tool_dir(root.join("no-tools"));
+        fs::write(root.join("config.local.yaml"), "# keep\ncamera:\n  width: 1280\nui:\n  onboarded: true\n").unwrap();
+        write_local_yaml_leaf(&st, &["ui", "autostart_initialized"], Value::Bool(true)).unwrap();
+        let doc = serde_yaml::from_str::<Value>(&fs::read_to_string(root.join("config.local.yaml")).unwrap()).unwrap();
+        assert_eq!(doc["ui"]["autostart_initialized"].as_bool(), Some(true));
+        assert_eq!(doc["ui"]["onboarded"].as_bool(), Some(true));
+        assert_eq!(doc["camera"]["width"].as_i64(), Some(1280));
+        assert!(read_ui_autostart_initialized(&st));
+
+        // 工具缺失 → 调 set_autostart 失败被忽略，仍写 initialized 标记且只跑一次
+        let root2 = fixture("autostart-first");
+        let st2 = AppState::new(root2.clone()).with_tool_dir(root2.join("no-tools"));
+        assert!(!read_ui_autostart_initialized(&st2));
+        let before = fs::read_to_string(root2.join("config.yaml")).unwrap();
+        ensure_default_autostart_inner(&st2, false);
+        assert!(read_ui_autostart_initialized(&st2));
+        let local2 = fs::read_to_string(root2.join("config.local.yaml")).unwrap();
+        assert!(local2.contains("autostart_initialized: true"), "{local2}");
+        assert_eq!(fs::read_to_string(root2.join("config.yaml")).unwrap(), before, "主配置不动");
+        // 已 true 不再自动开（第二次内容不变）
+        ensure_default_autostart_inner(&st2, false);
+        assert_eq!(fs::read_to_string(root2.join("config.local.yaml")).unwrap(), local2);
+        // selftest 跳过
+        let root3 = fixture("autostart-selftest");
+        let st3 = AppState::new(root3.clone()).with_tool_dir(root3.join("no-tools"));
+        ensure_default_autostart_inner(&st3, true);
+        assert!(!root3.join("config.local.yaml").exists(), "selftest 不写配置");
+        // set_autostart 失败不写 initialized 标记
+        let r = set_autostart_impl(&st3, true);
+        assert!(!r.ok);
+        assert!(!read_ui_autostart_initialized(&st3));
+        cleanup(&root);
+        cleanup(&root2);
+        cleanup(&root3);
+    }
+
+    #[test]
+    fn single_instance_mutex_name_is_stable_and_root_specific() {
+        let a = single_instance_mutex_name(Path::new("C:/Users/Alice/room-watch"));
+        let b = single_instance_mutex_name(Path::new("c:\\users\\alice\\room-watch\\"));
+        assert_eq!(a, b, "大小写 / 斜杠归一");
+        assert!(a.starts_with("Local\\room-watch-app-"), "{a}");
+        let c = single_instance_mutex_name(Path::new("C:/Users/Bob/room-watch"));
+        assert_ne!(a, c);
+        assert!(a.len() <= 120, "{a}");
     }
 }

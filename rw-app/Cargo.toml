@@ -1,6 +1,6 @@
 [package]
 name = "rw-app"
-version = "0.2.3"
+version = "0.2.4"
 edition = "2021"
 description = "room-watch desktop shell (Tauri 2)"
 publish = false
@@ -21,4 +21,5 @@ serde_json = "1"
 rw-core = { path = "../rw-core" }
 rw-vision = { path = "../rw-vision" }
 serde_yaml = "0.9"
+ureq = { version = "3.6", default-features = false, features = ["native-tls", "json"] }
 rusqlite = { version = "0.32", features = ["bundled"] }

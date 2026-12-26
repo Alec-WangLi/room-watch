@@ -2709,7 +2709,7 @@ dependencies = [
 
 [[package]]
 name = "rw-app"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "rusqlite",
  "rw-core",
@@ -2719,6 +2719,7 @@ dependencies = [
  "serde_yaml",
  "tauri",
  "tauri-build",
+ "ureq",
 ]
 
 [[package]]

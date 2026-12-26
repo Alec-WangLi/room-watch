@@ -51,6 +51,9 @@ fn cli_autostart_status_is_readonly() {
     assert!(out.status.success(), "stdout={stdout}");
     assert!(stdout.contains("\"ok\":true"), "{stdout}");
     assert!(stdout.contains("\"enabled\":false"), "{stdout}");
+    // F7-B1：status 兼容旧字段，新增看门狗任务字段
+    assert!(stdout.contains("\"watchdog_enabled\":"), "{stdout}");
+    assert!(stdout.contains("\"watchdog_task\":\"room-watch-watchdog\""), "{stdout}");
 }
 
 /// `say` 在 voice.enabled=false 时清晰失败（不启动音频链）。

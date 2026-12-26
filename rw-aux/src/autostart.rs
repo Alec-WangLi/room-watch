@@ -12,12 +12,69 @@ pub const DEFAULT_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\R
 pub const DEFAULT_SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 pub const DEFAULT_VALUE_NAME: &str = "room-watch";
 
+/// 计划任务看门狗任务名（HKCU 级，与 Run 值一起由 enable/disable 管理）。
+pub fn watchdog_task_name() -> &'static str {
+    crate::watchdog::WATCHDOG_TASK_NAME
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AutostartStatus {
     pub key: String,
     pub value_name: String,
     pub enabled: bool,
     pub command: Option<String>,
+    /// HKCU 计划任务 `room-watch-watchdog` 是否存在
+    pub watchdog_enabled: bool,
+    pub watchdog_task: String,
+    pub watchdog_error: Option<String>,
+}
+
+/// `--disable` 的结果：Run 值是否真被删除 + 看门狗任务是否真被删除。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DisableReport {
+    pub run_removed: bool,
+    pub watchdog_removed: bool,
+    pub watchdog_error: Option<String>,
+}
+
+/// enable：写 HKCU Run（失败即 Err）+ 注册看门狗计划任务（失败降级，不影响整体 ok）。
+pub fn enable_all(subkey: &str, value_name: &str, command: &str) -> Result<AutostartStatus, String> {
+    enable(subkey, value_name, command)?;
+    let (watchdog_enabled, watchdog_error) = match crate::watchdog::install_task(command) {
+        Ok(()) => (true, None),
+        Err(e) => (false, Some(e)),
+    };
+    Ok(AutostartStatus {
+        key: format!("HKCU\\{subkey}"),
+        value_name: value_name.to_string(),
+        enabled: true,
+        command: Some(command.to_string()),
+        watchdog_enabled,
+        watchdog_task: crate::watchdog::WATCHDOG_TASK_NAME.to_string(),
+        watchdog_error,
+    })
+}
+
+/// disable：删 Run（忽略不存在，现有语义）+ 删除看门狗任务（忽略不存在）。
+pub fn disable_all(subkey: &str, value_name: &str) -> Result<DisableReport, String> {
+    let run_removed = disable(subkey, value_name)?;
+    let (watchdog_removed, watchdog_error) = match crate::watchdog::delete_task() {
+        Ok(b) => (b, None),
+        Err(e) => (false, Some(e)),
+    };
+    Ok(DisableReport { run_removed, watchdog_removed, watchdog_error })
+}
+
+fn watchdog_state() -> (bool, Option<String>) {
+    let argv: Vec<String> = vec![
+        "/Query".into(),
+        "/TN".into(),
+        crate::watchdog::WATCHDOG_TASK_NAME.to_string(),
+    ];
+    match crate::watchdog::real_runner(&argv) {
+        Ok(o) => (o.code == 0, None),
+        Err(e) => (false, Some(e)),
+    }
 }
 
 /// 解析 `HKCU\Software\...` / `HKEY_CURRENT_USER\Software\...`，返回子键路径。
@@ -300,11 +357,15 @@ pub fn disable(subkey: &str, value_name: &str) -> Result<bool, String> {
 
 pub fn status(subkey: &str, value_name: &str) -> Result<AutostartStatus, String> {
     let command = query(subkey, value_name)?;
+    let (watchdog_enabled, watchdog_error) = watchdog_state();
     Ok(AutostartStatus {
         key: format!("HKCU\\{subkey}"),
         value_name: value_name.to_string(),
         enabled: command.as_ref().map(|c| !c.is_empty()).unwrap_or(false),
         command,
+        watchdog_enabled,
+        watchdog_task: crate::watchdog::WATCHDOG_TASK_NAME.to_string(),
+        watchdog_error,
     })
 }
 

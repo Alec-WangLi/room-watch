@@ -6,5 +6,6 @@
 pub mod autostart;
 pub mod heartbeat;
 pub mod voice;
+pub mod watchdog;
 
 pub const VERSION: &str = "0.1.0";

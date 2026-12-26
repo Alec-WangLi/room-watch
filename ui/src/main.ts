@@ -1,5 +1,6 @@
 import './style.css';
 import { convertFileSrc, invoke } from '@tauri-apps/api/core';
+import { listen } from '@tauri-apps/api/event';
 import { getCurrentWindow, type Window as TauriWindow } from '@tauri-apps/api/window';
 
 // ---------------------------------------------------------------- types
@@ -48,6 +49,7 @@ type StatusPayload = {
   dry_run?: boolean | null;
   recording?: boolean | null;
   note?: string | null;
+  desired_running?: boolean;
   recent_events: RecentEvent[];
 };
 
@@ -140,7 +142,15 @@ type SettingsData = {
     channel: string;
     channels: string[];
     wecom_bot: { webhook_masked: string; webhook_set: boolean; send_video: boolean; events: boolean };
-    webhook: { url_masked: string; url_set: boolean; events: boolean };
+    webhook: { url_masked: string; url_set: boolean; events: boolean; digest: boolean };
+    wxpusher: {
+      app_token_masked: string;
+      app_token_set: boolean;
+      uid: string;
+      events: boolean;
+      digest: boolean;
+    };
+    serverchan: { sendkey_masked: string; sendkey_set: boolean; events: boolean; digest: boolean };
   };
   camera: { index: number; source: string | null };
   snapshot: { keep_days: number };
@@ -154,8 +164,39 @@ type SettingsData = {
     prompt_after_hits: number;
   };
   voice: { enabled: boolean; text: string; cooldown_seconds: number; volume: number; volume_mode: string };
-  heartbeat: { url_masked: string; url_set: boolean; interval_minutes: number };
+  heartbeat: {
+    url_masked: string;
+    url_set: boolean;
+    interval_minutes: number;
+    local_active?: boolean;
+    last_ping_ok?: boolean | null;
+    last_ping_at?: string | null;
+    last_ping_error?: string | null;
+  };
   ui: { onboarded: boolean };
+};
+
+type UpdateInfo = {
+  current_version: string;
+  latest_version: string;
+  has_update: boolean;
+  release_name: string;
+  notes: string;
+  published_at: string;
+  html_url: string;
+  asset_name: string;
+  asset_size: number;
+  asset_url: string;
+};
+
+type UpdateProgress = {
+  status: string;
+  version: string;
+  downloaded: number;
+  total: number;
+  percent: number;
+  path: string;
+  error?: string | null;
 };
 
 type CameraListResult = { ok: boolean; videos: string[]; audios: string[]; error?: string | null };
@@ -182,6 +223,9 @@ type AutostartResult = {
   command?: string | null;
   message: string;
   error?: string | null;
+  watchdog_enabled?: boolean | null;
+  watchdog_task?: string | null;
+  watchdog_error?: string | null;
 };
 
 // ---------------------------------------------------------------- constants & state
@@ -222,6 +266,15 @@ const S = {
   controlBusy: false,
   notifyPreview: null as NotifyTestResult | null,
   notifyBusy: false,
+  notifyOpen: {} as Record<string, boolean>,
+  updateInfo: null as UpdateInfo | null,
+  updateChecking: false,
+  updateErr: '',
+  updateProgress: null as UpdateProgress | null,
+  updateInstalling: false,
+  updateActionErr: '',
+  updateDot: false,
+  autoResumeTried: false,
   markTarget: null as PersonCard | null,
   markBusy: false,
   selftestPage: null as string | null,
@@ -476,8 +529,38 @@ function updateStatusUI(): void {
   const strip = document.getElementById('status-strip-wrap');
   if (strip) strip.innerHTML = statusStripHtml();
 
+  // F7-B3：监控未运行横幅（onboarded 且非 online 时显示；默认隐藏）
+  const banner = document.getElementById('monitor-banner');
+  if (banner) banner.hidden = !monitorBannerVisible();
+
   const ver = $('sidebar-version');
   ver.textContent = S.appInfo ? `版本 ${S.appInfo.version}` : 'room-watch';
+}
+
+// ---------------------------------------------------------------- F7-B3：监控横幅 / 更新红点
+
+function monitorBannerVisible(): boolean {
+  const onboarded = !!(S.settings && S.settings.ui && S.settings.ui.onboarded);
+  return onboarded && !(S.status && S.status.online);
+}
+
+function monitorBannerHtml(): string {
+  const show = monitorBannerVisible();
+  const sub = S.status?.paused
+    ? '监控已暂停，点击右侧按钮可立即重新开始。'
+    : '点击右侧按钮可立即开始监控；抓拍与通知会随之恢复。';
+  return `<div class="card monitor-banner" id="monitor-banner"${show ? '' : ' hidden'}>
+    <div class="monitor-banner-text">
+      <b>监控当前未运行</b>
+      <span class="sub">${esc(sub)}</span>
+    </div>
+    <div class="btn-row"><button class="btn primary small" type="button" data-action="start-monitor"${S.controlBusy ? ' disabled' : ''}>开始监控</button></div>
+  </div>`;
+}
+
+function syncNavDot(): void {
+  const dot = document.getElementById('nav-settings-dot');
+  if (dot) dot.hidden = !S.updateDot;
 }
 
 // ---------------------------------------------------------------- overview
@@ -650,6 +733,7 @@ function renderOverview(): void {
       : '';
 
   el.innerHTML = `<div id="status-strip-wrap">${statusStripHtml()}</div>
+    ${monitorBannerHtml()}
     ${errBanner}
     ${hero}
     ${stats}
@@ -1038,6 +1122,28 @@ const FLOAT_RULES: Record<string, [number, number, string]> = {
 const INT_KEYS = new Set(Object.keys(INT_RULES));
 const FLOAT_KEYS = new Set(Object.keys(FLOAT_RULES));
 
+/** 凭据类字段：后端只回掩码，输入框 value 留空，留空 / 含 *** 不覆盖已有值。 */
+const SECRET_KEYS = new Set([
+  'notify_wecom_webhook',
+  'notify_webhook_url',
+  'notify_wxpusher_app_token',
+  'notify_serverchan_sendkey',
+  'monitor_heartbeat_url',
+]);
+
+type NotifyChannelId = 'wecom_bot' | 'webhook' | 'wxpusher' | 'serverchan';
+const NOTIFY_CHANNEL_IDS: NotifyChannelId[] = ['wecom_bot', 'webhook', 'wxpusher', 'serverchan'];
+const NOTIFY_CHANNEL_NAMES: Record<NotifyChannelId, string> = {
+  wecom_bot: '企业微信机器人',
+  webhook: '自定义 Webhook',
+  wxpusher: 'WxPusher',
+  serverchan: 'Server酱',
+};
+
+function notifyChannelName(id: string): string {
+  return (NOTIFY_CHANNEL_NAMES as Record<string, string>)[id] || id;
+}
+
 function baselineFor(key: string, s: SettingsData): string | number | boolean {
   switch (key) {
     case 'camera_index':
@@ -1050,6 +1156,20 @@ function baselineFor(key: string, s: SettingsData): string | number | boolean {
       return s.notify.wecom_bot.send_video;
     case 'notify_wecom_events':
       return s.notify.wecom_bot.events;
+    case 'notify_webhook_events':
+      return s.notify.webhook.events;
+    case 'notify_webhook_digest':
+      return s.notify.webhook.digest;
+    case 'notify_wxpusher_uid':
+      return s.notify.wxpusher.uid ?? '';
+    case 'notify_wxpusher_events':
+      return s.notify.wxpusher.events;
+    case 'notify_wxpusher_digest':
+      return s.notify.wxpusher.digest;
+    case 'notify_serverchan_events':
+      return s.notify.serverchan.events;
+    case 'notify_serverchan_digest':
+      return s.notify.serverchan.digest;
     case 'snapshot_keep_days':
       return s.snapshot.keep_days;
     case 'storage_max_total_gb':
@@ -1100,13 +1220,26 @@ function localValidate(key: string, raw: string): string {
     const [mn, mx, msg] = FLOAT_RULES[key];
     return n < mn || n > mx ? msg : '';
   }
-  if (key === 'notify_wecom_webhook' || key === 'monitor_heartbeat_url') {
+  if (key === 'notify_wecom_webhook' || key === 'notify_webhook_url' || key === 'monitor_heartbeat_url') {
     const t = raw.trim();
     if (t === '' || t.includes('***')) return '';
-    const maxLen = key === 'notify_wecom_webhook' ? 2048 : 1024;
+    const maxLen = key === 'monitor_heartbeat_url' ? 1024 : 2048;
     if (t.length > maxLen) return `地址过长（最多 ${maxLen} 字符）`;
     if (/\s/.test(t)) return '地址不能包含空白字符';
     if (!/^https?:\/\//i.test(t)) return '需以 http:// 或 https:// 开头';
+    return '';
+  }
+  if (key === 'notify_wxpusher_app_token' || key === 'notify_serverchan_sendkey') {
+    const t = raw.trim();
+    if (t === '' || t.includes('***')) return '';
+    if ([...t].length > 512) return '长度过长（最多 512 字符）';
+    if (/[\s\u0000-\u001f\u007f]/.test(t)) return '不能包含空白或控制字符';
+    return '';
+  }
+  if (key === 'notify_wxpusher_uid') {
+    const t = raw.trim();
+    if ([...t].length > 256) return '长度过长（最多 256 字符）';
+    if (/[\u0000-\u001f\u007f]/.test(t)) return '不能包含控制字符';
     return '';
   }
   if (key === 'camera_source') {
@@ -1215,12 +1348,19 @@ function settingsGroupDirty(group: HTMLElement): boolean {
     if (dirty) return;
     const key = el.dataset.key as string;
     if (el instanceof HTMLInputElement && el.type === 'checkbox') {
+      if (key === 'notify_channels') {
+        // F7-B3：渠道启用开关（一组同名 data-key，基线 = notify.channels 数组）
+        const ch = el.dataset.channel || '';
+        const on = (s.notify.channels || []).includes(ch);
+        if (el.checked !== on) dirty = true;
+        return;
+      }
       const base = baselineFor(key, s);
       if (typeof base === 'boolean' && el.checked !== base) dirty = true;
       return;
     }
     const t = el.value.trim();
-    const secret = key === 'notify_wecom_webhook' || key === 'monitor_heartbeat_url';
+    const secret = SECRET_KEYS.has(key);
     const base = baselineFor(key, s);
     if (secret) {
       if (t !== '' && !t.includes('***') && t !== base) dirty = true;
@@ -1239,6 +1379,91 @@ function updateSettingsDirty(group: HTMLElement | null): void {
   if (!group) return;
   const btn = group.querySelector<HTMLButtonElement>('button[data-action="save-settings"]');
   if (btn) btn.disabled = !settingsGroupDirty(group);
+}
+
+function notifyTestRow(id: NotifyChannelId): string {
+  return `<div class="set-row">
+    <div class="lab">测试通知</div>
+    <div class="ctl"><div class="ctl-inline">
+      <button class="btn small" type="button" data-action="test-notify-channel" data-channel="${id}"${S.notifyBusy ? ' disabled' : ''}>测试${esc(notifyChannelName(id))}（仅预览）</button>
+      <span class="set-hint">先在本机预览，确认后才会真实发送一条测试消息。</span>
+    </div></div>
+  </div>`;
+}
+
+function channelCardHtml(s: SettingsData, id: NotifyChannelId, configured: boolean, body: string): string {
+  const name = NOTIFY_CHANNEL_NAMES[id];
+  const enabled = (s.notify.channels || []).includes(id);
+  const chip = !enabled
+    ? '<span class="chip gray">未启用</span>'
+    : configured
+      ? '<span class="chip green">已启用</span>'
+      : '<span class="chip amber">已启用 · 待配置</span>';
+  const open = !!S.notifyOpen[id];
+  return `<div class="channel-card${open ? ' open' : ''}" data-channel-card="${id}">
+    <div class="channel-head" data-action="toggle-notify-card" data-channel="${id}">
+      <span class="ch-caret" aria-hidden="true">▸</span>
+      <span class="ch-name">${esc(name)}</span>
+      ${chip}
+      <span class="ch-spacer"></span>
+      <label class="switch ch-toggle" title="启用${esc(name)}" aria-label="启用${esc(name)}">
+        <input type="checkbox" data-key="notify_channels" data-channel="${id}"${enabled ? ' checked' : ''}>
+      </label>
+    </div>
+    <div class="channel-body"${open ? '' : ' hidden'}>
+      ${body}
+    </div>
+  </div>`;
+}
+
+/** F7-B3：设置页「系统 → 软件更新」区块内容（只局部刷新 #update-block，不重绘整个设置页）。 */
+function updateBlockInner(): string {
+  const cur = S.appInfo?.version || S.settings?.version || '';
+  const info = S.updateInfo;
+  const p = S.updateProgress;
+  const downloading = p?.status === 'downloading';
+  const installing = S.updateInstalling || p?.status === 'ready';
+
+  let statusHtml = '';
+  if (S.updateErr) statusHtml += `<span class="update-err">检查更新失败：${esc(S.updateErr)}</span>`;
+  if (info) {
+    if (!info.has_update) {
+      statusHtml += `<span class="set-hint">已是最新版本（v${esc(info.current_version || cur)}）</span>`;
+    } else {
+      statusHtml += `<span class="update-status">发现新版本 v${esc(info.latest_version)}</span>`;
+      if (info.release_name) statusHtml += `<span class="set-hint">${esc(info.release_name)}</span>`;
+      if (info.notes) statusHtml += `<pre class="update-notes">${esc(info.notes)}</pre>`;
+    }
+  }
+  if (downloading && p) {
+    const pct = Math.max(0, Math.min(100, Math.round(Number(p.percent) || 0)));
+    statusHtml += `<div class="update-progress">
+      <div class="progress"><i style="width:${pct}%"></i></div>
+      <span class="set-hint">正在下载 v${esc(p.version || info?.latest_version || '')} · ${pct}% · ${esc(fmtBytes(p.downloaded))} / ${esc(fmtBytes(p.total))}</span>
+    </div>`;
+  } else if (installing) {
+    statusHtml += `<div class="update-progress"><span class="update-status">正在安装并重启…</span></div>`;
+  } else if (p?.status === 'error') {
+    statusHtml += `<div class="update-progress"><span class="update-err">下载失败：${esc(p.error || '未知错误')}</span></div>`;
+  }
+  if (S.updateActionErr) statusHtml += `<span class="update-err">${esc(S.updateActionErr)}</span>`;
+
+  const showDownload = !!info && info.has_update && !downloading && !installing;
+  const downloadLabel = p?.status === 'error' || S.updateActionErr ? '重试下载并安装' : '下载并安装';
+  return `<div class="lab">软件更新</div>
+    <div class="ctl">
+      <div class="ctl-inline">
+        <span class="set-hint">当前版本 v${esc(cur || '—')}</span>
+        <button class="btn small" type="button" data-action="check-update"${S.updateChecking ? ' disabled' : ''}>${S.updateChecking ? '检查中…' : '检查更新'}</button>
+        ${showDownload ? `<button class="btn small primary" type="button" data-action="download-update">${downloadLabel}</button>` : ''}
+      </div>
+      ${statusHtml}
+    </div>`;
+}
+
+function refreshUpdateBlock(): void {
+  const el = document.getElementById('update-block');
+  if (el) el.innerHTML = updateBlockInner();
 }
 
 function renderSettings(): void {
@@ -1277,42 +1502,73 @@ function renderSettings(): void {
     ${inputRow('摄像头来源', 'camera_source', 'text', s.camera.source ?? '', { placeholder: '留空 = 使用上面的编号；可填 rtsp:// 或本地视频路径', hint: '网络摄像头地址可能含密码，显示时已脱敏；留空保存会清除自定义来源' })}
   `;
 
-  // ---- 通知
-  const chText = s.notify.channels.length ? s.notify.channels.join('、') : `${s.notify.channel}（未启用有效推送）`;
+  // ---- 通知（F7-B3：4 张渠道卡片 + 多渠道并行）
+  const enabledChs = s.notify.channels || [];
+  const chText = enabledChs.length ? enabledChs.map(notifyChannelName).join('、') : '未启用任何渠道';
   const previewHtml = S.notifyPreview
     ? `<pre class="preview-block">${esc(
         (S.notifyPreview.sent ? '【真实发送】' : '【预览，不联网】') +
-          `渠道：${S.notifyPreview.channel}\n${S.notifyPreview.output}${S.notifyPreview.error ? '\n错误：' + S.notifyPreview.error : ''}`,
+          `渠道：${notifyChannelName(S.notifyPreview.channel)}\n${S.notifyPreview.output}${S.notifyPreview.error ? '\n错误：' + S.notifyPreview.error : ''}`,
       )}</pre>`
     : '';
   const previewActions = S.notifyPreview?.ok && !S.notifyPreview.sent
     ? `<div class="set-row"><div class="lab">确认发送</div><div class="ctl"><div class="ctl-inline"><button class="btn small primary" type="button" data-action="notify-confirm-send"${S.notifyBusy ? ' disabled' : ''}>确认发送测试通知</button><span class="set-hint">预览已通过；确认后会真正联网发送一条测试消息。</span></div></div></div>`
     : '';
-  const notifyRows = `<div class="set-row"><div class="lab">生效渠道</div><div class="val">${esc(chText)}</div></div>
-    ${selectRow('推送渠道', 'notify_channel', s.notify.channel, [
-      ['wecom_bot', '企业微信机器人'],
-      ['webhook', '通用 Webhook'],
-      ['wxpusher', 'WxPusher'],
-      ['serverchan', 'Server酱'],
-      ['none', '不推送'],
-    ])}
-    <div class="set-row">
-      <div class="lab">企业微信 Webhook</div>
+  const wecomBody = `<div class="set-row">
+      <div class="lab">Webhook URL</div>
       <div class="ctl">
         <span class="val">${s.notify.wecom_bot.webhook_set ? esc(s.notify.wecom_bot.webhook_masked) : '未设置'}</span>
-        <div class="ctl-inline"><input type="text" data-key="notify_wecom_webhook" value="" placeholder="${s.notify.wecom_bot.webhook_set ? '输入新 webhook 以替换（当前值不会回显）' : 'https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=...'}"></div>
+        <div class="ctl-inline"><input type="text" data-key="notify_wecom_webhook" value="" placeholder="${esc(s.notify.wecom_bot.webhook_set ? s.notify.wecom_bot.webhook_masked : '未设置')}" autocomplete="off"></div>
         <span class="set-hint">凭据只显示掩码；留空或保持掩码不会覆盖已有值。</span>
         <small class="field-err" data-err-for="notify_wecom_webhook"></small>
       </div>
     </div>
+    ${checkboxRow('事件推送', 'notify_wecom_events', s.notify.wecom_bot.events, '有事件时推送；陌生人第 3 次出现追加身份标记提醒')}
     ${checkboxRow('发送录像', 'notify_wecom_send_video', s.notify.wecom_bot.send_video, '推送时附带事件录像（受大小上限限制）')}
-    ${checkboxRow('事件推送', 'notify_wecom_events', s.notify.wecom_bot.events, '陌生人第 3 次出现追加身份标记提醒')}
-    <div class="set-row">
-      <div class="lab">测试通知</div>
-      <div class="ctl"><div class="ctl-inline">
-        <button class="btn small" type="button" data-action="test-notify"${S.notifyBusy ? ' disabled' : ''}>测试通知（仅预览）</button>
-        <span class="set-hint">预览不会联网；发送前需要再次确认。</span>
-      </div></div>
+    ${notifyTestRow('wecom_bot')}`;
+  const webhookBody = `<div class="set-row">
+      <div class="lab">Webhook URL</div>
+      <div class="ctl">
+        <span class="val">${s.notify.webhook.url_set ? esc(s.notify.webhook.url_masked) : '未设置'}</span>
+        <div class="ctl-inline"><input type="text" data-key="notify_webhook_url" value="" placeholder="${esc(s.notify.webhook.url_set ? s.notify.webhook.url_masked : '未设置')}" autocomplete="off"></div>
+        <span class="set-hint">以 POST JSON 推送到该地址；凭据只显示掩码，留空不会覆盖已有值。</span>
+        <small class="field-err" data-err-for="notify_webhook_url"></small>
+      </div>
+    </div>
+    ${checkboxRow('事件推送', 'notify_webhook_events', s.notify.webhook.events, '有事件时推送通知')}
+    ${checkboxRow('每日摘要', 'notify_webhook_digest', s.notify.webhook.digest, '每天汇总一次当天的进出情况')}
+    ${notifyTestRow('webhook')}`;
+  const wxpusherBody = `<div class="set-row">
+      <div class="lab">AppToken</div>
+      <div class="ctl">
+        <span class="val">${s.notify.wxpusher.app_token_set ? esc(s.notify.wxpusher.app_token_masked) : '未设置'}</span>
+        <div class="ctl-inline"><input type="text" data-key="notify_wxpusher_app_token" value="" placeholder="${esc(s.notify.wxpusher.app_token_set ? s.notify.wxpusher.app_token_masked : '未设置')}" autocomplete="off"></div>
+        <span class="set-hint">凭据只显示掩码；留空或保持掩码不会覆盖已有值。</span>
+        <small class="field-err" data-err-for="notify_wxpusher_app_token"></small>
+      </div>
+    </div>
+    ${inputRow('UID', 'notify_wxpusher_uid', 'text', s.notify.wxpusher.uid ?? '', { placeholder: '接收人的 UID（可留空，稍后填写）', hint: '回显已保存的 UID；多个 UID 以英文逗号分隔' })}
+    ${checkboxRow('事件推送', 'notify_wxpusher_events', s.notify.wxpusher.events, '有事件时推送通知')}
+    ${checkboxRow('每日摘要', 'notify_wxpusher_digest', s.notify.wxpusher.digest, '每天汇总一次当天的进出情况')}
+    ${notifyTestRow('wxpusher')}`;
+  const serverchanBody = `<div class="set-row">
+      <div class="lab">SendKey</div>
+      <div class="ctl">
+        <span class="val">${s.notify.serverchan.sendkey_set ? esc(s.notify.serverchan.sendkey_masked) : '未设置'}</span>
+        <div class="ctl-inline"><input type="text" data-key="notify_serverchan_sendkey" value="" placeholder="${esc(s.notify.serverchan.sendkey_set ? s.notify.serverchan.sendkey_masked : '未设置')}" autocomplete="off"></div>
+        <span class="set-hint">凭据只显示掩码；留空或保持掩码不会覆盖已有值。</span>
+        <small class="field-err" data-err-for="notify_serverchan_sendkey"></small>
+      </div>
+    </div>
+    ${checkboxRow('事件推送', 'notify_serverchan_events', s.notify.serverchan.events, '有事件时推送通知')}
+    ${checkboxRow('每日摘要', 'notify_serverchan_digest', s.notify.serverchan.digest, '每天汇总一次当天的进出情况')}
+    ${notifyTestRow('serverchan')}`;
+  const notifyRows = `<div class="set-row"><div class="lab">生效渠道</div><div class="val">${esc(chText)}</div></div>
+    <div class="channel-list">
+      ${channelCardHtml(s, 'wecom_bot', !!s.notify.wecom_bot.webhook_set, wecomBody)}
+      ${channelCardHtml(s, 'webhook', !!s.notify.webhook.url_set, webhookBody)}
+      ${channelCardHtml(s, 'wxpusher', !!(s.notify.wxpusher.app_token_set && (s.notify.wxpusher.uid || '').trim()), wxpusherBody)}
+      ${channelCardHtml(s, 'serverchan', !!s.notify.serverchan.sendkey_set, serverchanBody)}
     </div>
     ${previewActions}
   `;
@@ -1359,23 +1615,42 @@ function renderSettings(): void {
           ? '已开启（点击关闭）'
           : '已关闭（点击开启）';
   const autoHint = auto?.error ? `错误：${auto.error}` : auto?.ok ? `当前用户启动项（${auto.key || 'HKCU Run'}）` : auto?.message || '';
+  const hb = s.heartbeat;
+  const hbLastRow = hb.last_ping_at
+    ? `<div class="set-row">
+        <div class="lab">外部心跳上次上报</div>
+        <div class="ctl">
+          <span class="val">${hb.last_ping_ok ? '成功' : '失败'} · ${esc(fmtIsoLocal(hb.last_ping_at))}</span>
+          ${hb.last_ping_error ? `<small class="field-err">${esc(hb.last_ping_error)}</small>` : ''}
+        </div>
+      </div>`
+    : '';
+  const watchdogText = auto && auto.ok
+    ? `${auto.watchdog_enabled ? '看门狗：已启用' : '看门狗：未启用'}${auto.watchdog_error ? ` · ${auto.watchdog_error}` : ''}`
+    : '';
   const systemRows = `<div class="set-row">
-      <div class="lab">心跳 URL</div>
+      <div class="lab">外部心跳上报（可选）</div>
       <div class="ctl">
-        <span class="val">${s.heartbeat.url_set ? esc(s.heartbeat.url_masked) : '未设置'}${s.heartbeat.url_set ? '' : '（留空即不启用）'}</span>
-        <div class="ctl-inline"><input type="text" data-key="monitor_heartbeat_url" value="" placeholder="${s.heartbeat.url_set ? '输入新 URL 以替换（当前值不会回显）' : 'https://hc-ping.com/<uuid>'}"></div>
+        <span class="val">${hb.url_set ? esc(hb.url_masked) : '未设置'}</span>
+        <div class="ctl-inline"><input type="text" data-key="monitor_heartbeat_url" value="" placeholder="${esc(hb.url_set ? hb.url_masked : 'https://hc-ping.com/<uuid>')}" autocomplete="off"></div>
         <span class="set-hint">URL 可能含 token，只显示掩码；留空或保持掩码不会覆盖已有值。</span>
         <small class="field-err" data-err-for="monitor_heartbeat_url"></small>
       </div>
     </div>
-    ${inputRow('心跳间隔（分钟）', 'heartbeat_interval_minutes', 'number', s.heartbeat.interval_minutes, { narrow: true, hint: '1–1440 分钟' })}
+    <div class="set-note">本地运行心跳每 1 秒自动刷新，用于界面在线判定（已生效，无需配置）。配置外部 URL 后，guardian 每 N 分钟向该地址发送一次 GET 请求用于外部报活（如 healthchecks.io）；留空关闭。</div>
+    ${inputRow('心跳间隔（分钟）', 'heartbeat_interval_minutes', 'number', hb.interval_minutes, { narrow: true, hint: '1–1440 分钟' })}
+    ${hbLastRow}
     <div class="set-row">
-      <div class="lab">开机自启</div>
-      <div class="ctl"><div class="ctl-inline">
-        <button class="btn small${auto?.ok && auto.enabled ? ' primary' : ''}" type="button" data-action="toggle-autostart"${S.autostartBusy ? ' disabled' : ''}>${esc(autoLabel)}</button>
-        <span class="set-hint">${esc(autoHint)}</span>
-      </div></div>
+      <div class="lab">开机自启与崩溃守护</div>
+      <div class="ctl">
+        <div class="ctl-inline">
+          <button class="btn small${auto?.ok && auto.enabled ? ' primary' : ''}" type="button" data-action="toggle-autostart"${S.autostartBusy ? ' disabled' : ''}>${esc(autoLabel)}</button>
+          <span class="set-hint">${esc(autoHint)}</span>
+        </div>
+        ${watchdogText ? `<span class="set-hint">${esc(watchdogText)}</span>` : ''}
+      </div>
     </div>
+    <div class="set-note">登录后自动启动监控；计划任务每 5 分钟检查 guardian，异常退出自动拉起（用户主动停止除外）。</div>
     <div class="set-row">
       <div class="lab">使用指导</div>
       <div class="ctl"><div class="ctl-inline">
@@ -1383,16 +1658,17 @@ function renderSettings(): void {
         <span class="set-hint">重新查看摄像头、微信通知与本人识别的设置步骤。</span>
       </div></div>
     </div>
-    <div class="set-row"><div class="lab">版本</div><div class="val">room-watch ${esc(s.version)} · 构建 ${esc(s.version)}</div></div>
+    <div class="set-row update-row" id="update-block">${updateBlockInner()}</div>
+    <div class="set-row"><div class="lab">版本</div><div class="val">room-watch ${esc(s.version)}</div></div>
   `;
 
   el.innerHTML = `${errBanner}<div class="settings-wrap">
     ${settingsGroup('监控', 'monitor', monitorRows, '', '监控进程启停，以及摄像头与数据根位置。')}
-    ${settingsGroup('通知', 'notify', notifyRows, previewHtml, '推送渠道与凭据；凭据只显示掩码，留空不会覆盖已有值。')}
+    ${settingsGroup('通知', 'notify', notifyRows, previewHtml, '可同时启用多个推送渠道；凭据只显示掩码，留空不会覆盖已有值。')}
     ${settingsGroup('人物与识别', 'vision', visionRows, '', '识别阈值、暗光增强与陌生人提醒频率。')}
     ${settingsGroup('存储与录像', 'record', recordRows, '', '抓拍保留天数、容量上限与录像时长。')}
     ${settingsGroup('声音', 'voice', voiceRows, '', '现场语音播报的开关、文案与音量。')}
-    ${settingsGroup('系统', 'system', systemRows, '', '心跳、开机自启与使用指导入口。')}
+    ${settingsGroup('系统', 'system', systemRows, '', '心跳、开机自启、使用指导与软件更新。')}
   </div>`;
   el.querySelectorAll<HTMLElement>('.set-group').forEach((g) => updateSettingsDirty(g));
 }
@@ -1427,12 +1703,13 @@ async function saveSettingsGroup(btn: HTMLElement): Promise<void> {
   group.querySelectorAll<HTMLInputElement | HTMLSelectElement>('[data-key]').forEach((el) => {
     const key = el.dataset.key as string;
     if (el instanceof HTMLInputElement && el.type === 'checkbox') {
+      if (key === 'notify_channels') return; // 统一在循环后汇总
       const base = baselineFor(key, s);
       if (typeof base === 'boolean' && el.checked !== base) patch[key] = el.checked;
       return;
     }
     const raw = el.value;
-    const secret = key === 'notify_wecom_webhook' || key === 'monitor_heartbeat_url';
+    const secret = SECRET_KEYS.has(key);
     if (secret) {
       const t = raw.trim();
       if (t === '' || t.includes('***') || t === baselineFor(key, s)) return;
@@ -1461,6 +1738,21 @@ async function saveSettingsGroup(btn: HTMLElement): Promise<void> {
     }
   });
   if (hasErr) return;
+  // F7-B3：通知渠道集合（空数组也发送，表示全禁）
+  if (group.dataset.group === 'notify') {
+    const toggles = group.querySelectorAll<HTMLInputElement>('input[type="checkbox"][data-key="notify_channels"]');
+    if (toggles.length > 0) {
+      const next = NOTIFY_CHANNEL_IDS.filter((id) => {
+        const el = group.querySelector<HTMLInputElement>(
+          `input[type="checkbox"][data-key="notify_channels"][data-channel="${id}"]`,
+        );
+        return !!(el && el.checked);
+      });
+      const base = (s.notify.channels || []).filter((c) => (NOTIFY_CHANNEL_IDS as string[]).includes(c));
+      const same = next.length === base.length && next.every((id) => base.includes(id));
+      if (!same) patch['notify_channels'] = next;
+    }
+  }
   if (Object.keys(patch).length === 0) {
     toast('没有需要保存的修改');
     return;
@@ -1521,11 +1813,10 @@ async function doMonitorControl(action: 'start_monitor' | 'stop_monitor'): Promi
   }
 }
 
-async function doTestNotify(send: boolean): Promise<void> {
+async function doTestNotify(send: boolean, channelOverride?: string): Promise<void> {
   if (S.notifyBusy) return;
-  let channel = S.settings?.notify.channel || 'wecom_bot';
-  const sel = document.querySelector<HTMLSelectElement>('#view-settings select[data-key="notify_channel"]');
-  if (sel && sel.value) channel = sel.value;
+  const fallback = S.notifyPreview?.channel || S.settings?.notify.channels?.[0] || S.settings?.notify.channel || 'wecom_bot';
+  const channel = send ? (channelOverride || fallback) : (channelOverride || fallback);
   S.notifyBusy = true;
   renderSettings();
   try {
@@ -1565,6 +1856,183 @@ async function doToggleAutostart(): Promise<void> {
   } finally {
     S.autostartBusy = false;
     renderSettings();
+  }
+}
+
+// ---------------------------------------------------------------- F7-B3：应用内更新
+
+let updateUnlisten: (() => void) | null = null;
+let updatePollTimer: number | undefined;
+let updateInstallStarted = false;
+
+function stopUpdatePolling(): void {
+  if (updatePollTimer !== undefined) {
+    window.clearInterval(updatePollTimer);
+    updatePollTimer = undefined;
+  }
+}
+
+async function attachUpdateListener(): Promise<void> {
+  if (updateUnlisten) return;
+  try {
+    updateUnlisten = await listen<UpdateProgress>('update-progress', (ev) => {
+      applyUpdateProgress(ev.payload);
+    });
+  } catch {
+    updateUnlisten = null; // 非 Tauri 环境 / 权限缺失：靠 400ms 轮询兜底
+  }
+}
+
+function applyUpdateProgress(p: UpdateProgress | null | undefined): void {
+  if (!p) return;
+  S.updateProgress = p;
+  refreshUpdateBlock();
+  if (p.status === 'ready') {
+    stopUpdatePolling();
+    void installUpdateOnce();
+  } else if (p.status === 'error') {
+    stopUpdatePolling();
+  }
+}
+
+async function pollUpdateProgress(): Promise<void> {
+  try {
+    const p = await invoke<UpdateProgress>('get_update_progress');
+    if (!p) return;
+    // 下载线程刚启动时后端可能仍报 idle，避免把本地的「下载中」状态冲掉
+    if (p.status === 'idle' && S.updateProgress && S.updateProgress.status !== 'idle') return;
+    if (S.updateProgress && p.status === S.updateProgress.status && p.downloaded === S.updateProgress.downloaded) return;
+    applyUpdateProgress(p);
+  } catch {
+    /* 轮询失败忽略，等下一次 */
+  }
+}
+
+function startUpdatePolling(): void {
+  stopUpdatePolling();
+  updatePollTimer = window.setInterval(() => {
+    void pollUpdateProgress();
+  }, 400);
+}
+
+async function installUpdateOnce(): Promise<void> {
+  if (updateInstallStarted) return;
+  updateInstallStarted = true;
+  S.updateInstalling = true;
+  S.updateActionErr = '';
+  refreshUpdateBlock();
+  try {
+    await invoke('install_update');
+    stopUpdatePolling();
+    // 后端写 marker → 拉起安装器 → 800ms 后退出进程；界面保持「正在安装并重启…」
+  } catch (e) {
+    updateInstallStarted = false;
+    S.updateInstalling = false;
+    S.updateActionErr = `安装失败：${String(e)}`;
+    S.updateProgress = {
+      status: 'error',
+      version: S.updateProgress?.version || S.updateInfo?.latest_version || '',
+      downloaded: S.updateProgress?.downloaded || 0,
+      total: S.updateProgress?.total || 0,
+      percent: S.updateProgress?.percent || 0,
+      path: S.updateProgress?.path || '',
+      error: String(e),
+    };
+    refreshUpdateBlock();
+  }
+}
+
+async function doCheckUpdate(manual: boolean): Promise<void> {
+  if (S.updateChecking) return;
+  if (!manual && S.selftest) return;
+  if (manual) {
+    S.updateChecking = true;
+    S.updateErr = '';
+    refreshUpdateBlock();
+  }
+  try {
+    const info = await invoke<UpdateInfo>('check_update');
+    S.updateInfo = info;
+    if (manual) S.updateErr = '';
+    if (info.has_update) {
+      if (!manual) {
+        S.updateDot = true;
+        syncNavDot();
+        toast(`发现新版本 v${info.latest_version}，可在「设置 → 系统」中更新`);
+      }
+    } else if (manual) {
+      S.updateDot = false;
+      syncNavDot();
+    }
+  } catch (e) {
+    if (manual) S.updateErr = String(e);
+    else console.warn('check_update failed', e);
+  } finally {
+    S.updateChecking = false;
+    refreshUpdateBlock();
+  }
+}
+
+async function doDownloadUpdate(): Promise<void> {
+  const info = S.updateInfo;
+  if (!info || !info.has_update) return;
+  if (S.updateProgress?.status === 'downloading' || S.updateInstalling) return;
+  const ok = await askConfirm(
+    '下载并安装更新',
+    `将下载 v${info.latest_version} 安装包${info.asset_size ? `（${fmtBytes(info.asset_size)}）` : ''}，下载完成后自动静默安装并重启应用；重启后监控会自动恢复。`,
+    '下载并安装',
+  );
+  if (!ok) return;
+  S.updateActionErr = '';
+  updateInstallStarted = false;
+  S.updateInstalling = false;
+  S.updateProgress = {
+    status: 'downloading',
+    version: info.latest_version,
+    downloaded: 0,
+    total: info.asset_size || 0,
+    percent: 0,
+    path: '',
+    error: null,
+  };
+  refreshUpdateBlock();
+  await attachUpdateListener();
+  startUpdatePolling();
+  try {
+    // 后端 download_update 标注 rename_all="snake_case"（与 enroll_owner 一致），参数名必须 snake_case
+    await invoke('download_update', {
+      asset_url: info.asset_url,
+      asset_name: info.asset_name,
+      version: info.latest_version,
+    });
+  } catch (e) {
+    stopUpdatePolling();
+    S.updateProgress = { ...S.updateProgress, status: 'error', error: String(e) };
+    refreshUpdateBlock();
+  }
+}
+
+// ---------------------------------------------------------------- F7-B3：监控自动恢复
+
+async function maybeAutoResumeMonitor(): Promise<void> {
+  if (S.selftest || S.autoResumeTried) return;
+  S.autoResumeTried = true;
+  const st = S.status;
+  const onboarded = !!(S.settings && S.settings.ui && S.settings.ui.onboarded);
+  if (!st || st.desired_running !== true || st.online || !onboarded) return;
+  try {
+    const res = await invoke<ControlResult>('start_monitor');
+    if (res.ok) {
+      toast('已自动恢复监控');
+      S.status = await invoke<StatusPayload>('get_status').catch(() => S.status);
+      if (S.status) S.statusErr = S.status.error || '';
+      updateStatusUI();
+      await refreshData();
+    } else {
+      toast(`自动恢复监控失败：${res.error || res.message || '未知错误'}`);
+    }
+  } catch (e) {
+    toast(`自动恢复监控失败：${String(e)}`);
   }
 }
 
@@ -2353,8 +2821,14 @@ function switchView(view: ViewName): void {
   });
   const [title, sub] = TITLES[view];
   $('page-title').textContent = title;
+  const winTitle = document.getElementById('win-title');
+  if (winTitle) winTitle.textContent = title;
   $('page-sub').textContent = sub;
   $('main-scroll').scrollTop = 0;
+  if (view === 'settings' && S.updateDot) {
+    S.updateDot = false;
+    syncNavDot();
+  }
 }
 
 // ---------------------------------------------------------------- data loading
@@ -2596,6 +3070,11 @@ async function initialLoad(): Promise<void> {
   await nextFrame();
   await sendReady(errors.length === 0);
   startPolling();
+  // F7-B3：非自检模式下尝试自动恢复期望运行的监控，并静默检查更新
+  if (!S.selftest) {
+    void maybeAutoResumeMonitor();
+    void doCheckUpdate(false);
+  }
   // 首次使用指导：非自检模式且尚未完成引导时自动打开（不阻塞 ui_ready）
   if (!S.selftest && S.settings && S.settings.ui && !S.settings.ui.onboarded && !W.open) {
     openWizard(false);
@@ -2730,11 +3209,32 @@ function initEvents(): void {
       void doMonitorControl('stop_monitor');
     } else if (action === 'test-notify') {
       void doTestNotify(false);
+    } else if (action === 'test-notify-channel') {
+      void doTestNotify(false, actEl.dataset.channel || 'wecom_bot');
+    } else if (action === 'toggle-notify-card') {
+      // 渠道卡片展开/收起；点击卡片头的开关本身不触发展开
+      if (target.closest('.ch-toggle')) return;
+      const id = actEl.dataset.channel || '';
+      const card = actEl.closest<HTMLElement>('.channel-card');
+      if (!id || !card) return;
+      const open = !card.classList.contains('open');
+      card.classList.toggle('open', open);
+      const body = card.querySelector<HTMLElement>('.channel-body');
+      if (body) body.hidden = !open;
+      S.notifyOpen[id] = open;
     } else if (action === 'notify-confirm-send') {
-      const channel = S.notifyPreview?.channel || S.settings?.notify.channel || 'wecom_bot';
-      void askConfirm('发送测试通知', `将真实联网向渠道「${channel}」发送一条测试消息，可能让对方收到通知。确认继续？`, '确认发送').then((ok) => {
-        if (ok) void doTestNotify(true);
+      const channel = S.notifyPreview?.channel || S.settings?.notify.channels?.[0] || S.settings?.notify.channel || 'wecom_bot';
+      void askConfirm(
+        '发送测试通知',
+        `将真实联网向渠道「${notifyChannelName(channel)}」发送一条测试消息，可能让对方收到通知。确认继续？`,
+        '确认发送',
+      ).then((ok) => {
+        if (ok) void doTestNotify(true, channel);
       });
+    } else if (action === 'check-update') {
+      void doCheckUpdate(true);
+    } else if (action === 'download-update') {
+      void doDownloadUpdate();
     } else if (action === 'toggle-autostart') {
       void doToggleAutostart();
     } else if (action === 'go-events') {

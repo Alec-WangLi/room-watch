@@ -1,6 +1,6 @@
 ﻿; room-watch NSIS installer (F2b). UTF-8 with BOM (required for Chinese literals); Unicode true.
 ; Build with rw\scripts\build-installer.ps1, which passes:
-;   /DVERSION=0.2.3 /DSTAGE=<stage dir> /DOUTFILE=<temp exe> /DAPP_SIZE_KB=<kb>
+;   /DVERSION=0.2.4 /DSTAGE=<stage dir> /DOUTFILE=<temp exe> /DAPP_SIZE_KB=<kb>
 
 Unicode true
 SetCompressor /SOLID lzma
@@ -9,7 +9,7 @@ SetCompressor /SOLID lzma
 !include "LogicLib.nsh"
 
 !ifndef VERSION
-  !define VERSION "0.2.3"
+  !define VERSION "0.2.4"
 !endif
 !ifndef STAGE
   !error "STAGE is not defined. Pass /DSTAGE=<staging directory>."
@@ -180,6 +180,22 @@ flag_ok:
 
   CreateDirectory "$SMPROGRAMS\room-watch"
   CreateShortCut "$SMPROGRAMS\room-watch\room-watch.lnk" "$INSTDIR\rw-app.exe" "" "$INSTDIR\rw-app.exe" 0
+
+  ; ---- F7-B4: 安装/升级收尾自动恢复监控 ----
+  ; --if-desired 只在 desired_state.json 为 true（升级前监控在跑 / 用户期望开启）时拉起；
+  ; 用户主动停止过（false）或全新安装（无该文件）时跳过。失败不影响安装结果。
+  ${If} ${FileExists} "$INSTDIR\rw-agent-cli.exe"
+    nsExec::ExecToStack '"$INSTDIR\rw-agent-cli.exe" start --if-desired --root "$LOCALAPPDATA\room-watch" --config "$LOCALAPPDATA\room-watch\config.yaml"'
+    Pop $0
+    Pop $1
+  ${EndIf}
+
+  ; ---- F7-B4: 应用内更新（静默安装 /S）装完后自动重启界面 ----
+  ; update_relaunch 标记只有 in-app updater 会写，交互式手动安装不会出现。
+  ${If} ${FileExists} "$LOCALAPPDATA\room-watch\var\state\update_relaunch"
+    Delete "$LOCALAPPDATA\room-watch\var\state\update_relaunch"
+    Exec '"$INSTDIR\rw-app.exe"'
+  ${EndIf}
   Goto sec_main_done
 
 dir_fail:
@@ -191,13 +207,13 @@ dir_fail_silent:
 sec_main_done:
 SectionEnd
 
-Section /o "创建桌面快捷方式" SecDesktop
+Section "创建桌面快捷方式" SecDesktop
   SetShellVarContext current
   CreateShortCut "$DESKTOP\room-watch.lnk" "$INSTDIR\rw-app.exe" "" "$INSTDIR\rw-app.exe" 0
 SectionEnd
 
 LangString DESC_SecMain ${LANG_SIMPCHINESE} "room-watch 主程序及全部运行组件（必装）：桌面界面、命令行工具、模型、ffmpeg、ONNX Runtime。"
-LangString DESC_SecDesktop ${LANG_SIMPCHINESE} "在桌面创建 room-watch 快捷方式（可选，默认不勾选）。"
+LangString DESC_SecDesktop ${LANG_SIMPCHINESE} "在桌面创建 room-watch 快捷方式（默认勾选）。"
 
 !insertmacro MUI_FUNCTION_DESCRIPTION_BEGIN
   !insertmacro MUI_DESCRIPTION_TEXT ${SecMain} $(DESC_SecMain)

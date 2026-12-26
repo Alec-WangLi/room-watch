@@ -9,6 +9,9 @@
 //!
 //! 超时取 `monitor.heartbeat_timeout_seconds`（默认 10，最小 1 秒）。
 use rw_core::config::AppConfig;
+use rw_core::paths::DataPaths;
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -81,6 +84,69 @@ pub enum PingOutcome {
     SkippedNoUrl,
     SkippedNotDue,
     DisabledInterval,
+}
+
+/// 一次真实 ping 的结果记录（落盘 `var/state/heartbeat_last.json`）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PingRecord {
+    pub ok: bool,
+    pub at_ms: i64,
+    pub status: Option<u16>,
+    pub elapsed_ms: u64,
+    pub error: Option<String>,
+}
+
+impl PingRecord {
+    /// 只记录真实发出的一次 ping（Skipped* / DisabledInterval → None，不打盘）。
+    pub fn from_outcome(at_ms: i64, elapsed_ms: u64, outcome: &PingOutcome) -> Option<Self> {
+        match outcome {
+            PingOutcome::Sent { status } => Some(Self {
+                ok: true,
+                at_ms,
+                status: Some(*status),
+                elapsed_ms,
+                error: None,
+            }),
+            PingOutcome::Failed(e) => Some(Self {
+                ok: false,
+                at_ms,
+                status: None,
+                elapsed_ms,
+                error: Some(e.clone()),
+            }),
+            _ => None,
+        }
+    }
+}
+
+pub fn heartbeat_last_path(root: &Path) -> PathBuf {
+    DataPaths::new(root).state_dir().join("heartbeat_last.json")
+}
+
+/// 原子写 `heartbeat_last.json`（tmp + rename，自动创建 state_dir）。
+pub fn write_ping_record(root: &Path, rec: &PingRecord) -> std::io::Result<()> {
+    let path = heartbeat_last_path(root);
+    if let Some(d) = path.parent() {
+        std::fs::create_dir_all(d)?;
+    }
+    let tmp = path.with_extension("tmp");
+    let body = serde_json::to_string_pretty(rec)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
+    std::fs::write(&tmp, body)?;
+    std::fs::rename(&tmp, &path)
+}
+
+/// 记一次 ping 结果：无 root 或跳过类结果 → None（不写盘 / 不覆盖上次结果）。
+pub fn track_outcome(
+    root: Option<&Path>,
+    at_ms: i64,
+    elapsed_ms: u64,
+    outcome: &PingOutcome,
+) -> Option<PingRecord> {
+    let root = root?;
+    let rec = PingRecord::from_outcome(at_ms, elapsed_ms, outcome)?;
+    let _ = write_ping_record(root, &rec);
+    Some(rec)
 }
 
 fn build_agent(timeout_seconds: u64) -> ureq::Agent {
@@ -317,5 +383,64 @@ mod tests {
             agent.config().tls_config().provider(),
             ureq::tls::TlsProvider::NativeTls
         );
+    }
+
+    fn tmp_root(tag: &str) -> std::path::PathBuf {
+        let base = std::env::var("RW_TEST_TMP").unwrap_or_else(|_| "D:/Rust/tmp/p2c_check".to_string());
+        let n = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let d = std::path::PathBuf::from(base).join(format!("hb_{}_{}_{}", tag, std::process::id(), n));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn ping_record_from_outcome_maps_sent_failed_and_skips() {
+        let rec = PingRecord::from_outcome(1_000, 12, &PingOutcome::Sent { status: 204 }).unwrap();
+        assert!(rec.ok);
+        assert_eq!(rec.status, Some(204));
+        assert_eq!(rec.at_ms, 1_000);
+        assert_eq!(rec.elapsed_ms, 12);
+        assert!(rec.error.is_none());
+
+        let bad = PingRecord::from_outcome(2_000, 30, &PingOutcome::Failed("HTTP 500".into())).unwrap();
+        assert!(!bad.ok);
+        assert_eq!(bad.status, None);
+        assert_eq!(bad.error.as_deref(), Some("HTTP 500"));
+
+        assert!(PingRecord::from_outcome(3_000, 1, &PingOutcome::SkippedNotDue).is_none());
+        assert!(PingRecord::from_outcome(3_000, 1, &PingOutcome::SkippedNoUrl).is_none());
+        assert!(PingRecord::from_outcome(3_000, 1, &PingOutcome::DisabledInterval).is_none());
+    }
+
+    #[test]
+    fn track_outcome_writes_heartbeat_last_only_when_root_given() {
+        let sent = PingOutcome::Sent { status: 200 };
+        assert!(track_outcome(None, 1_000, 5, &sent).is_none(), "无 root 不写盘");
+        let root = tmp_root("rec");
+        let r = track_outcome(Some(&root), 5_000, 7, &sent).unwrap();
+        assert_eq!(r.at_ms, 5_000);
+        let p = heartbeat_last_path(&root);
+        assert_eq!(p, root.join("var").join("state").join("heartbeat_last.json"));
+        let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
+        assert_eq!(v["ok"], true, "{v}");
+        assert_eq!(v["status"], 200, "{v}");
+        assert_eq!(v["at_ms"], 5_000, "{v}");
+        assert_eq!(v["elapsed_ms"], 7, "{v}");
+        assert!(v["error"].is_null(), "{v}");
+
+        // 失败覆盖写
+        let _ = track_outcome(Some(&root), 9_000, 3, &PingOutcome::Failed("connect refused".into())).unwrap();
+        let v2: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
+        assert_eq!(v2["ok"], false, "{v2}");
+        assert_eq!(v2["at_ms"], 9_000, "{v2}");
+        assert!(v2["error"].as_str().unwrap().contains("connect refused"), "{v2}");
+        // 跳过类不覆盖上次结果
+        assert!(track_outcome(Some(&root), 10_000, 1, &PingOutcome::SkippedNotDue).is_none());
+        let v3: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
+        assert_eq!(v3["at_ms"], 9_000, "skipped 不应写盘: {v3}");
     }
 }

@@ -114,7 +114,11 @@ impl Drop for HeartbeatRunner {
     }
 }
 
-fn maybe_start_heartbeat(cfg: rw_aux::heartbeat::HeartbeatConfig, logger: Logger) -> Option<HeartbeatRunner> {
+fn maybe_start_heartbeat(
+    root: std::path::PathBuf,
+    cfg: rw_aux::heartbeat::HeartbeatConfig,
+    logger: Logger,
+) -> Option<HeartbeatRunner> {
     if !cfg.configured() || !(cfg.interval_minutes > 0.0) {
         return None;
     }
@@ -123,7 +127,13 @@ fn maybe_start_heartbeat(cfg: rw_aux::heartbeat::HeartbeatConfig, logger: Logger
     let handle = thread::spawn(move || {
         let mut hb = rw_aux::heartbeat::Heartbeat::new();
         while !stop_w.load(Ordering::Relaxed) {
-            match hb.maybe_ping(rw_core::now_ms(), &cfg.url, cfg.interval_minutes, cfg.timeout_seconds) {
+            let at_ms = rw_core::now_ms();
+            let t0 = Instant::now();
+            let outcome = hb.maybe_ping(at_ms, &cfg.url, cfg.interval_minutes, cfg.timeout_seconds);
+            let elapsed_ms = t0.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
+            // 每次真实 ping 的结果落盘 var/state/heartbeat_last.json（跳过类不写）
+            rw_aux::heartbeat::track_outcome(Some(&root), at_ms, elapsed_ms, &outcome);
+            match outcome {
                 rw_aux::heartbeat::PingOutcome::Sent { status } => {
                     logger.info(&format!("heartbeat ok status={status}"));
                 }
@@ -141,6 +151,18 @@ fn maybe_start_heartbeat(cfg: rw_aux::heartbeat::HeartbeatConfig, logger: Logger
         }
     });
     Some(HeartbeatRunner { stop, handle: Some(handle) })
+}
+
+/// guardian pid 文件守卫：退出（含提前 return）时 best-effort 删除。
+struct GuardianPidFile {
+    root: std::path::PathBuf,
+    pid: u32,
+}
+
+impl Drop for GuardianPidFile {
+    fn drop(&mut self) {
+        watcher::remove_guardian_pid_if(&self.root, self.pid);
+    }
 }
 
 fn build_child_command(opts: &GuardOptions) -> Command {
@@ -178,6 +200,26 @@ pub fn run_guard(opts: &GuardOptions) -> ExitOutcome {
     let _ = fs::create_dir_all(&logs);
     let logger = Logger::new(logs.join("guardian.log"), watcher::LOG_MAX_BYTES);
 
+    // guardian pid 文件：写入 + 退出时 best-effort 删除（cmd_start 幂等判重用）
+    let my_pid = std::process::id();
+    if let Err(e) = watcher::write_guardian_pid(root, my_pid) {
+        logger.warn(&format!("写 guardian.pid 失败: {e}"));
+    }
+    let _pid_guard = GuardianPidFile { root: root.clone(), pid: my_pid };
+
+    let outcome = run_guard_loop(opts, &logger);
+    // guardian 正常 Stop（paused / stop_requested / graceful+0）→ desired=false；
+    // 异常退出（如 spawn_error）保留 desired=true，交给看门狗/下次 start 处理。
+    if outcome.code == 0 && outcome.reason == "graceful" {
+        if let Err(e) = watcher::write_desired(root, false) {
+            logger.warn(&format!("写 desired_state.json 失败: {e}"));
+        }
+    }
+    outcome
+}
+
+fn run_guard_loop(opts: &GuardOptions, logger: &Logger) -> ExitOutcome {
+    let root = &opts.root;
     let settings = watcher::load_agent_settings(
         root,
         &opts.config_path,
@@ -198,7 +240,7 @@ pub fn run_guard(opts: &GuardOptions) -> ExitOutcome {
         .as_ref()
         .map(|s| s.heartbeat.clone())
         .unwrap_or_default();
-    let _heartbeat_runner = maybe_start_heartbeat(hb_cfg, logger.clone());
+    let _heartbeat_runner = maybe_start_heartbeat(root.to_path_buf(), hb_cfg, logger.clone());
     let healthy_seconds = 60.0;
     let mut consecutive: u32 = 0;
     let mut restarts: u64 = 0;
@@ -374,11 +416,11 @@ mod tests {
         let logger = Logger::new(root.join("guardian.log"), 1024);
         let cfg = rw_aux::heartbeat::HeartbeatConfig::default();
         assert!(!cfg.configured());
-        assert!(maybe_start_heartbeat(cfg, logger.clone()).is_none(), "无 URL 不应启动心跳线程");
+        assert!(maybe_start_heartbeat(root.clone(), cfg, logger.clone()).is_none(), "无 URL 不应启动心跳线程");
         let mut zero = rw_aux::heartbeat::HeartbeatConfig::default();
         zero.url = "http://127.0.0.1:9/ping".into();
         zero.interval_minutes = 0.0;
-        assert!(maybe_start_heartbeat(zero, logger).is_none(), "间隔 0 视为关闭");
+        assert!(maybe_start_heartbeat(root, zero, logger).is_none(), "间隔 0 视为关闭");
     }
 
     #[test]
@@ -393,5 +435,24 @@ mod tests {
         let v1: serde_json::Value = serde_json::from_str(lines[1]).unwrap();
         assert_eq!(v0["event"], "spawn");
         assert_eq!(v1["restart_count"], 1);
+    }
+
+    #[test]
+    fn guardian_writes_pid_and_clears_desired_on_paused_stop() {
+        let root = temp_root("g-paused-desired");
+        watcher::write_desired(&root, true).unwrap();
+        watcher::set_paused(&root).unwrap();
+        let opts = GuardOptions {
+            root: root.clone(),
+            config_path: root.join("config.yaml"),
+            dry_run: true,
+            source: None,
+            max_frames: None,
+            once: false,
+        };
+        let out = run_guard(&opts);
+        assert_eq!(out.code, 0);
+        assert!(!watcher::read_desired(&root), "Stop(paused) → desired=false");
+        assert!(watcher::read_guardian_pid(&root).is_none(), "退出应删 guardian.pid");
     }
 }

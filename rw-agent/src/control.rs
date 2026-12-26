@@ -10,7 +10,7 @@ use crate::watcher::{
     self, LastExitFile, StatusFile, WatcherOptions,
 };
 
-pub const BOOL_FLAGS: &[&str] = &["foreground", "dry-run", "once", "json", "help"];
+pub const BOOL_FLAGS: &[&str] = &["foreground", "dry-run", "once", "json", "help", "if-desired"];
 pub const VALUE_OPTS: &[&str] = &["source", "max-frames", "config", "root"];
 
 pub fn usage() -> String {
@@ -22,8 +22,10 @@ pub fn usage() -> String {
 命令:\n\
   watch  [--foreground] [--dry-run] [--source SRC] [--max-frames N] [--config P] [--root DIR]\n\
          前台运行监控主循环（SRC: device:N | images:DIR | ffmpeg:FILE；默认取 camera.source 或 device:<camera.index>）\n\
-  start  [同 watch 参数]   后台启动 guardian（同 exe 的 guard 子命令），清除 paused/stop.request 后立即返回\n\
-  stop   [--config P] [--root DIR]  写 stop.request + paused，等待 watcher 退出（≤20s）\n\
+  start  [同 watch 参数] [--if-desired]   后台启动 guardian（同 exe 的 guard 子命令），清除 paused/stop.request 后立即返回\n\
+         已检测到 guardian/watcher 存活时幂等返回（打印 guardian already running pid=...）；\n\
+         --if-desired: 仅当 desired_state.json 为 true 才启动，否则打印 start: desired=false, skip 并返回 0\n\
+  stop   [--config P] [--root DIR]  写 stop.request + paused（并记 desired=false），等待 watcher 退出（≤20s）\n\
   status [--json] [--config P] [--root DIR]  读 status.json 并判定心跳/进程存活，输出在线状态与最近事件\n\
   guard  [--once] [--dry-run] [--source SRC] [--max-frames N] [--config P] [--root DIR]\n\
          守护循环：子进程异常退出按退避重启；--once 只拉起一次不重启\n\
@@ -379,7 +381,54 @@ fn spawn_detached(exe: &Path, args: &[String]) -> Result<u32, String> {
     Ok(child.id())
 }
 
+/// start 进入时的决策。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StartDecision {
+    /// `--if-desired` 且 desired_state=false → 不 spawn、不改文件
+    SkipDesired,
+    /// guardian.pid 存活，或 status.json 的 pid 存活且 state=running → 幂等返回
+    AlreadyRunning(u32),
+    /// 正常拉起
+    Spawn,
+}
+
+fn running_guardian_pid(root: &Path) -> Option<u32> {
+    if let Some(pid) = watcher::read_guardian_pid(root) {
+        if pid_alive(pid) {
+            return Some(pid);
+        }
+    }
+    match watcher::read_status(&watcher::status_path(root)) {
+        Some(st) if st.state == "running" && pid_alive(st.pid) => Some(st.pid),
+        _ => None,
+    }
+}
+
+pub fn decide_start(root: &Path, if_desired: bool) -> StartDecision {
+    if if_desired && !watcher::read_desired(root) {
+        return StartDecision::SkipDesired;
+    }
+    match running_guardian_pid(root) {
+        Some(pid) => StartDecision::AlreadyRunning(pid),
+        None => StartDecision::Spawn,
+    }
+}
+
 fn cmd_start(p: &ParsedArgs, root: &Path, config: &Path) -> i32 {
+    match decide_start(root, p.flag("if-desired")) {
+        StartDecision::SkipDesired => {
+            println!("start: desired=false, skip");
+            return 0;
+        }
+        StartDecision::AlreadyRunning(pid) => {
+            if let Err(e) = watcher::write_desired(root, true) {
+                eprintln!("start: 写 desired_state.json 失败: {e}");
+            }
+            println!("guardian already running pid={pid}");
+            return 0;
+        }
+        StartDecision::Spawn => {}
+    }
     watcher::clear_paused(root);
     watcher::clear_stop_request(root);
     let exe = match std::env::current_exe() {
@@ -399,6 +448,9 @@ fn cmd_start(p: &ParsedArgs, root: &Path, config: &Path) -> i32 {
     forward_watch_args(p, &mut args);
     match spawn_detached(&exe, &args) {
         Ok(pid) => {
+            if let Err(e) = watcher::write_desired(root, true) {
+                eprintln!("start: 写 desired_state.json 失败: {e}");
+            }
             println!("guardian started pid={pid} root={}", root.display());
             0
         }
@@ -419,6 +471,11 @@ fn cmd_stop(root: &Path) -> i32 {
     };
     if let Err(e) = watcher::set_paused(root) {
         eprintln!("stop: 写入 paused 失败: {e}");
+        return 1;
+    }
+    // 用户主动停止：记 desired=false（无论 watcher 是否在跑）
+    if let Err(e) = watcher::write_desired(root, false) {
+        eprintln!("stop: 写 desired_state.json 失败: {e}");
         return 1;
     }
     let st = watcher::read_status(&watcher::status_path(root));
@@ -703,5 +760,81 @@ mod tests {
         assert_eq!(resolve_config_path(root, None), PathBuf::from("D:/tmp/rwroot/config.yaml"));
         assert_eq!(resolve_config_path(root, Some("conf/a.yaml")), PathBuf::from("D:/tmp/rwroot/conf/a.yaml"));
         assert_eq!(resolve_config_path(root, Some("C:/abs/a.yaml")), PathBuf::from("C:/abs/a.yaml"));
+    }
+
+    #[test]
+    fn if_desired_flag_parses_and_usage_mentions_it() {
+        let p = parse_args(&s(&["start", "--if-desired", "--root", "D:/x"])).unwrap();
+        assert_eq!(p.command, "start");
+        assert!(p.flag("if-desired"));
+        assert_eq!(p.opt("root"), Some("D:/x"));
+        assert!(usage().contains("--if-desired"), "{}", usage());
+        assert!(parse_args(&s(&["start", "--if-desired=1"])).unwrap_err().contains("不接受取值"));
+    }
+
+    #[test]
+    fn decide_start_skips_when_if_desired_and_desired_false() {
+        let root = crate::pipeline::test_support::temp_root("start-skip");
+        watcher::write_desired(&root, false).unwrap();
+        assert_eq!(decide_start(&root, true), StartDecision::SkipDesired);
+        assert_eq!(decide_start(&root, false), StartDecision::Spawn, "非 --if-desired 照常 spawn 判定");
+        watcher::write_desired(&root, true).unwrap();
+        assert_eq!(decide_start(&root, true), StartDecision::Spawn);
+        assert_eq!(decide_start(&root, false), StartDecision::Spawn, "缺失 guardian/status 时 spawn");
+    }
+
+    #[test]
+    fn decide_start_detects_running_guardian_pid_and_status() {
+        let root = crate::pipeline::test_support::temp_root("start-dup");
+        let me = std::process::id();
+        assert_eq!(decide_start(&root, false), StartDecision::Spawn);
+        watcher::write_guardian_pid(&root, me).unwrap();
+        assert_eq!(decide_start(&root, false), StartDecision::AlreadyRunning(me));
+        watcher::write_guardian_pid(&root, u32::MAX).unwrap();
+        assert_eq!(decide_start(&root, false), StartDecision::Spawn, "死 pid → spawn");
+        watcher::remove_guardian_pid_if(&root, u32::MAX);
+        let st = StatusFile { pid: me, state: "running".into(), ..Default::default() };
+        watcher::write_status(&watcher::status_path(&root), &st).unwrap();
+        assert_eq!(decide_start(&root, false), StartDecision::AlreadyRunning(me));
+        let st2 = StatusFile { pid: me, state: "stopped".into(), ..Default::default() };
+        watcher::write_status(&watcher::status_path(&root), &st2).unwrap();
+        assert_eq!(decide_start(&root, false), StartDecision::Spawn, "state!=running → spawn");
+    }
+
+    #[test]
+    fn cmd_start_if_desired_skip_writes_nothing_and_returns_zero() {
+        let root = crate::pipeline::test_support::temp_root("start-ifd");
+        let cfg = root.join("config.yaml");
+        watcher::write_desired(&root, false).unwrap();
+        let before = fs::read_to_string(watcher::desired_state_path(&root)).unwrap();
+        let p = parse_args(&s(&["start", "--if-desired", "--root", &root.to_string_lossy()])).unwrap();
+        assert_eq!(cmd_start(&p, &root, &cfg), 0);
+        assert_eq!(fs::read_to_string(watcher::desired_state_path(&root)).unwrap(), before, "不改 desired_state.json");
+        assert!(watcher::read_guardian_pid(&root).is_none(), "不 spawn guardian");
+        assert!(!watcher::paused_path(&root).exists());
+        assert!(!watcher::stop_request_path(&root).exists());
+    }
+
+    #[test]
+    fn cmd_start_idempotent_when_guardian_alive_keeps_desired_true() {
+        let root = crate::pipeline::test_support::temp_root("start-dup2");
+        let cfg = root.join("config.yaml");
+        let me = std::process::id();
+        watcher::write_guardian_pid(&root, me).unwrap();
+        watcher::write_desired(&root, true).unwrap();
+        let p = parse_args(&s(&["start", "--if-desired", "--root", &root.to_string_lossy()])).unwrap();
+        assert_eq!(cmd_start(&p, &root, &cfg), 0);
+        assert!(watcher::read_desired(&root), "幂等命中保持 desired=true");
+        assert_eq!(watcher::read_guardian_pid(&root), Some(me), "不覆盖 guardian.pid / 不 spawn");
+    }
+
+    #[test]
+    fn cmd_stop_writes_desired_false() {
+        let root = crate::pipeline::test_support::temp_root("stop-desired");
+        watcher::write_desired(&root, true).unwrap();
+        // 未检测到运行中的 watcher 也照样写 desired=false
+        assert_eq!(cmd_stop(&root), 0);
+        assert!(!watcher::read_desired(&root), "stop 写 desired=false");
+        assert!(watcher::stop_requested(&root) && watcher::is_paused(&root));
     }
 }

@@ -8,16 +8,18 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use tauri::{AppHandle, Manager, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 
+use rw_app::updater::{self, UpdateInfo, UpdateProgress};
 use rw_app::{
-    app_info_impl, autostart_status_impl, enroll_owner_impl, get_settings_impl, is_under,
-    list_cameras_impl, list_captures_impl, list_events_impl, list_people_impl, mark_person_impl,
-    normalize_lexical, probe_camera_impl, run_status, save_settings_impl, set_autostart_impl,
-    start_monitor_impl, stop_monitor_impl, test_notify_impl, vision_summary_impl, AppInfo,
-    AppState, AutostartResult, CameraListResult, CaptureDay, ControlResult, EnrollOwnerResult,
-    EventRow, MarkPersonReq, MarkResult, MaskedSettings, NotifyTestResult, PeoplePayload,
-    ProbeCameraResult, SettingsPatch, StatusPayload, VisionSummary,
+    app_info_impl, autostart_status_impl, ensure_default_autostart, enroll_owner_impl,
+    get_settings_impl, is_under, list_cameras_impl, list_captures_impl, list_events_impl,
+    list_people_impl, mark_person_impl, normalize_lexical, probe_camera_impl, run_status,
+    save_settings_impl, set_autostart_impl, single_instance_mutex_name, start_monitor_impl,
+    stop_monitor_impl, test_notify_impl, vision_summary_impl, AppInfo, AppState, AutostartResult,
+    CameraListResult, CaptureDay, ControlResult, EnrollOwnerResult, EventRow, MarkPersonReq,
+    MarkResult, MaskedSettings, NotifyTestResult, PeoplePayload, ProbeCameraResult,
+    SettingsPatch, StatusPayload, VisionSummary,
 };
 
 fn now_ms() -> u128 {
@@ -310,6 +312,103 @@ fn ui_ready(payload: serde_json::Value, app: AppHandle) -> Result<String, String
     Ok("ok".to_owned())
 }
 
+fn selftest_active() -> bool {
+    std::env::var_os("RW_UI_SELFTEST").is_some() || std::env::args().any(|a| a == "--selftest")
+}
+
+/// 单实例：`Local\room-watch-app-<root hash>` 命名互斥体。已有实例 → 直接退出 0。
+/// 句柄存进静态变量，保持到进程退出（不主动 CloseHandle）。
+#[cfg(windows)]
+fn acquire_single_instance(root: &Path) {
+    use std::os::windows::ffi::OsStrExt;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static MUTEX_HANDLE: AtomicUsize = AtomicUsize::new(0);
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateMutexW(attrs: *mut core::ffi::c_void, initial_owner: i32, name: *const u16) -> *mut core::ffi::c_void;
+        fn GetLastError() -> u32;
+    }
+    let name_utf16: Vec<u16> = std::ffi::OsStr::new(&single_instance_mutex_name(root))
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    unsafe {
+        let h = CreateMutexW(std::ptr::null_mut(), 0, name_utf16.as_ptr());
+        if h.is_null() {
+            eprintln!("room-watch: CreateMutexW 失败，跳过单实例检查");
+            return;
+        }
+        MUTEX_HANDLE.store(h as usize, Ordering::SeqCst);
+        if GetLastError() == 183 {
+            eprintln!("room-watch: 已有实例在运行（root={}），退出", root.display());
+            std::process::exit(0);
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn acquire_single_instance(_root: &Path) {}
+
+// ---------------------------------------------------------------- updates (F7-B2)
+
+#[tauri::command]
+async fn check_update(state: State<'_, AppState>) -> Result<UpdateInfo, String> {
+    let st = state.inner().clone();
+    let cur = st.version.clone();
+    match tauri::async_runtime::spawn_blocking(move || updater::check_update_blocking(&cur)).await {
+        Ok(r) => r,
+        Err(e) => Err(format!("检查更新异常：{e}")),
+    }
+}
+
+#[tauri::command(rename_all = "snake_case")]
+fn download_update(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    asset_url: String,
+    asset_name: String,
+    version: String,
+) -> Result<(), String> {
+    updater::validate_download_request(&asset_url, &asset_name)?;
+    {
+        let p = state.update_progress.lock().map_err(|_| "进度状态锁损坏".to_string())?;
+        if p.status == "downloading" {
+            return Err("正在下载中".into());
+        }
+    }
+    let progress = state.update_progress.clone();
+    let root = state.root.clone();
+    std::thread::spawn(move || {
+        let app_handle = app.clone();
+        let emit = |p: &UpdateProgress| {
+            let _ = app_handle.emit("update-progress", p);
+        };
+        if let Err(e) = updater::run_download_blocking(&progress, &root, &asset_url, &asset_name, &version, emit) {
+            eprintln!("room-watch: 下载更新失败：{e}");
+        }
+    });
+    Ok(())
+}
+
+#[tauri::command]
+fn get_update_progress(state: State<'_, AppState>) -> UpdateProgress {
+    state
+        .update_progress
+        .lock()
+        .map(|p| p.clone())
+        .unwrap_or_default()
+}
+
+#[tauri::command]
+fn install_update(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    updater::install_update_impl(state.inner())?;
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(800));
+        app.exit(0);
+    });
+    Ok(())
+}
+
 fn main() {
     let root = resolve_root().unwrap_or_else(|e| {
         eprintln!("room-watch: {e}");
@@ -320,13 +419,17 @@ fn main() {
         Ok(false) => {}
         Err(e) => eprintln!("room-watch: {e}"),
     }
-    let state = AppState::new(root);
+    let state = AppState::new(root.clone());
     eprintln!(
         "room-watch v{} root={} config={}",
         state.version,
         state.root.display(),
         state.config_path.display()
     );
+    // 单实例（resolve_root 之后、tauri builder 之前；selftest 跳过）
+    if !selftest_active() {
+        acquire_single_instance(&root);
+    }
 
     tauri::Builder::default()
         .manage(state)
@@ -344,6 +447,8 @@ fn main() {
             if let Err(e) = scope.allow_directory(&preview_dir, true) {
                 eprintln!("asset scope allow {}: {e}", preview_dir.display());
             }
+            // F7-B2：首次运行默认开启自启 + 看门狗（selftest 跳过；失败只记日志）
+            ensure_default_autostart(st.inner());
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -365,7 +470,11 @@ fn main() {
             set_autostart,
             list_cameras,
             probe_camera,
-            enroll_owner
+            enroll_owner,
+            check_update,
+            download_update,
+            get_update_progress,
+            install_update
         ])
         .run(tauri::generate_context!())
         .expect("error while running room-watch");

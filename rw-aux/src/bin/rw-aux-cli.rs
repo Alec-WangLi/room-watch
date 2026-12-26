@@ -15,7 +15,8 @@ fn usage() -> &'static str {
   rw-aux-cli heartbeat --test [--url URL] [--timeout SECS] [--config P] [--root DIR] [--json]\n\
         发一次心跳 GET（默认用配置 monitor.heartbeat_url / heartbeat_timeout_seconds）\n\
   rw-aux-cli autostart --status | --enable | --disable [--key HKCU\\...] [--value-name N] [--command CMD] [--json]\n\
-        HKCU Run 键增/删/查；默认只读 status，值名 room-watch\n\
+        HKCU Run 键增/删/查 + 计划任务看门狗 room-watch-watchdog（每 5 分钟幂等拉起，--json 带 watchdog_enabled/watchdog_task）；\n\
+        --command 建议使用 `start --if-desired --root <root> --config <config>`（引号包 exe 时按引号拆分）；默认只读 status，值名 room-watch\n\
 \n\
 通用选项:\n\
   --config P    配置文件（默认 <root>/config.yaml）\n\
@@ -234,12 +235,35 @@ fn cmd_autostart(p: &Parsed) -> i32 {
     let json = p.has("json");
     if enable {
         let command = p.opt("command").map(|s| s.to_string()).unwrap_or_else(autostart::default_command);
-        match autostart::enable(&subkey, value_name, &command) {
-            Ok(()) => {
+        match autostart::enable_all(&subkey, value_name, &command) {
+            Ok(st) => {
                 if json {
-                    println!("{}", serde_json::json!({"ok": true, "action": "enable", "key": format!("HKCU\\{subkey}"), "value_name": value_name, "command": command}));
+                    println!(
+                        "{}",
+                        serde_json::json!({
+                            "ok": true,
+                            "action": "enable",
+                            "key": st.key,
+                            "value_name": st.value_name,
+                            "command": command,
+                            "watchdog_enabled": st.watchdog_enabled,
+                            "watchdog_task": st.watchdog_task,
+                            "watchdog_error": st.watchdog_error,
+                        })
+                    );
                 } else {
-                    println!("autostart enabled key=HKCU\\{subkey} value={value_name} command={command}");
+                    println!(
+                        "autostart enabled key={} value={} command={} watchdog_enabled={} watchdog_task={}{}",
+                        st.key,
+                        st.value_name,
+                        command,
+                        st.watchdog_enabled,
+                        st.watchdog_task,
+                        match &st.watchdog_error {
+                            Some(e) => format!(" watchdog_error={e}"),
+                            None => String::new(),
+                        }
+                    );
                 }
                 0
             }
@@ -249,12 +273,26 @@ fn cmd_autostart(p: &Parsed) -> i32 {
             }
         }
     } else if disable {
-        match autostart::disable(&subkey, value_name) {
-            Ok(removed) => {
+        match autostart::disable_all(&subkey, value_name) {
+            Ok(rep) => {
                 if json {
-                    println!("{}", serde_json::json!({"ok": true, "action": "disable", "removed": removed}));
+                    println!(
+                        "{}",
+                        serde_json::json!({
+                            "ok": true,
+                            "action": "disable",
+                            "removed": rep.run_removed,
+                            "run_removed": rep.run_removed,
+                            "watchdog_removed": rep.watchdog_removed,
+                            "watchdog_task": autostart::watchdog_task_name(),
+                            "watchdog_error": rep.watchdog_error,
+                        })
+                    );
                 } else {
-                    println!("autostart disabled removed={removed}");
+                    println!(
+                        "autostart disabled removed={} watchdog_removed={}",
+                        rep.run_removed, rep.watchdog_removed
+                    );
                 }
                 0
             }
@@ -268,15 +306,18 @@ fn cmd_autostart(p: &Parsed) -> i32 {
             Ok(st) => {
                 if json {
                     println!("{}", serde_json::to_string(&serde_json::json!({
-                        "ok": true, "enabled": st.enabled, "key": st.key, "value_name": st.value_name, "command": st.command
+                        "ok": true, "enabled": st.enabled, "key": st.key, "value_name": st.value_name, "command": st.command,
+                        "watchdog_enabled": st.watchdog_enabled, "watchdog_task": st.watchdog_task, "watchdog_error": st.watchdog_error
                     })).unwrap());
                 } else {
                     println!(
-                        "autostart enabled={} key={} value={} command={}",
+                        "autostart enabled={} key={} value={} command={} watchdog_enabled={} watchdog_task={}",
                         st.enabled,
                         st.key,
                         st.value_name,
-                        st.command.as_deref().unwrap_or("")
+                        st.command.as_deref().unwrap_or(""),
+                        st.watchdog_enabled,
+                        st.watchdog_task
                     );
                 }
                 0

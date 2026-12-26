@@ -14,32 +14,7 @@
 <div class="app">
   <!-- ================= 自绘标题栏（F6-A：Tauri decorations:false） ================= -->
   <header class="titlebar" data-tauri-drag-region>
-    <div class="titlebar-brand" data-tauri-drag-region>
-      <svg class="tb-logo" viewBox="0 0 1024 1024" aria-hidden="true" data-tauri-drag-region>
-        <defs>
-          <linearGradient id="tb-bg" x1="0" y1="0" x2="1" y2="1">
-            <stop offset="0" stop-color="#243651"/>
-            <stop offset="0.52" stop-color="#0E1828"/>
-            <stop offset="1" stop-color="#070C14"/>
-          </linearGradient>
-          <linearGradient id="tb-ring" x1="0.12" y1="0.05" x2="0.88" y2="0.95">
-            <stop offset="0" stop-color="#A6DEFF"/>
-            <stop offset="0.42" stop-color="#2F95FF"/>
-            <stop offset="1" stop-color="#0A44C8"/>
-          </linearGradient>
-          <clipPath id="tb-sq"><rect x="56" y="56" width="912" height="912" rx="224"/></clipPath>
-        </defs>
-        <g clip-path="url(#tb-sq)">
-          <rect x="56" y="56" width="912" height="912" fill="url(#tb-bg)"/>
-        </g>
-        <circle cx="512" cy="512" r="252" fill="none" stroke="url(#tb-ring)" stroke-width="74"/>
-        <circle cx="512" cy="512" r="96" fill="none" stroke="url(#tb-ring)" stroke-width="38"/>
-        <circle cx="512" cy="512" r="40" fill="#BFE6FF"/>
-        <circle cx="782" cy="242" r="80" fill="#0B1422"/>
-        <circle cx="782" cy="242" r="56" fill="#FF5E4A"/>
-      </svg>
-      <span id="win-title" data-tauri-drag-region>room-watch</span>
-    </div>
+    <span id="win-title" class="win-title" data-tauri-drag-region>概览</span>
     <div class="titlebar-actions">
       <button class="win-btn" id="win-min" type="button" aria-label="最小化窗口" title="最小化">
         <svg width="11" height="11" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" aria-hidden="true"><path d="M2 6h8"/></svg>
@@ -124,6 +99,7 @@
     <button class="nav-item" data-view="settings">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .34 1.87l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.7 1.7 0 0 0-1.87-.34 1.7 1.7 0 0 0-1.03 1.56V21a2 2 0 1 1-4 0v-.09a1.7 1.7 0 0 0-1.11-1.56 1.7 1.7 0 0 0-1.87.34l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.7 1.7 0 0 0 .34-1.87 1.7 1.7 0 0 0-1.56-1.03H3a2 2 0 1 1 0-4h.09a1.7 1.7 0 0 0 1.56-1.11 1.7 1.7 0 0 0-.34-1.87l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.7 1.7 0 0 0 1.87.34h.02A1.7 1.7 0 0 0 10 3.09V3a2 2 0 1 1 4 0v.09a1.7 1.7 0 0 0 1.03 1.56 1.7 1.7 0 0 0 1.87-.34l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.7 1.7 0 0 0-.34 1.87v.02c.14.62.7 1.06 1.34 1.09H21a2 2 0 1 1 0 4h-.09a1.7 1.7 0 0 0-1.51 1.03z"/></svg>
       <span>设置</span>
+      <span class="nav-dot" id="nav-settings-dot" title="有可用更新" hidden></span>
     </button>
 
     <div class="sidebar-foot">

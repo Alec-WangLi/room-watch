@@ -103,6 +103,63 @@ pub fn guardian_history_path(root: &Path) -> PathBuf {
     state_dir(root).join("guardian_history.jsonl")
 }
 
+/// 用户期望监控开启的持久化状态（`start` 写 true；`stop` / guardian 正常停止写 false）。
+pub fn desired_state_path(root: &Path) -> PathBuf {
+    state_dir(root).join("desired_state.json")
+}
+
+/// guardian 进程 pid 文件（纯文本 pid）。
+pub fn guardian_pid_path(root: &Path) -> PathBuf {
+    state_dir(root).join("guardian.pid")
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, Default)]
+pub struct DesiredState {
+    pub desired: bool,
+    pub updated_ms: i64,
+}
+
+/// 读期望状态：文件缺失 / 损坏 → false。
+pub fn read_desired(root: &Path) -> bool {
+    fs::read_to_string(desired_state_path(root))
+        .ok()
+        .and_then(|s| serde_json::from_str::<DesiredState>(&s).ok())
+        .map(|d| d.desired)
+        .unwrap_or(false)
+}
+
+/// 原子写期望状态（tmp + rename，自动创建 state_dir）。
+pub fn write_desired(root: &Path, desired: bool) -> std::io::Result<()> {
+    let path = desired_state_path(root);
+    if let Some(d) = path.parent() {
+        fs::create_dir_all(d)?;
+    }
+    let tmp = path.with_extension("tmp");
+    let body = serde_json::to_string_pretty(&DesiredState { desired, updated_ms: rw_core::now_ms() })
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
+    fs::write(&tmp, body)?;
+    fs::rename(&tmp, &path)
+}
+
+pub fn write_guardian_pid(root: &Path, pid: u32) -> std::io::Result<()> {
+    let path = guardian_pid_path(root);
+    if let Some(d) = path.parent() {
+        fs::create_dir_all(d)?;
+    }
+    fs::write(&path, pid.to_string())
+}
+
+pub fn read_guardian_pid(root: &Path) -> Option<u32> {
+    fs::read_to_string(guardian_pid_path(root)).ok()?.trim().parse::<u32>().ok()
+}
+
+/// 仅当文件里仍是该 pid 时删除（避免误删新 guardian 写的 pid 文件）。
+pub fn remove_guardian_pid_if(root: &Path, pid: u32) {
+    if read_guardian_pid(root) == Some(pid) {
+        let _ = fs::remove_file(guardian_pid_path(root));
+    }
+}
+
 fn write_json_atomic<T: Serialize>(path: &Path, v: &T) -> Result<(), String> {
     if let Some(p) = path.parent() {
         fs::create_dir_all(p).map_err(|e| format!("mkdir {}: {e}", p.display()))?;
@@ -1352,5 +1409,49 @@ mod tests {
         no_face_req.require_face = false;
         assert!(should_speak_alert(&no_face_req, "stranger_enter", false));
         assert!(!should_speak_alert(&on, "blocked_enter", true));
+    }
+}
+
+#[cfg(test)]
+mod desired_state_tests {
+    use super::*;
+    use crate::pipeline::test_support::temp_root;
+
+    #[test]
+    fn desired_state_path_is_under_var_state() {
+        let root = Path::new("D:/tmp/rw-desired");
+        assert_eq!(desired_state_path(root), state_dir(root).join("desired_state.json"));
+        assert_eq!(guardian_pid_path(root), state_dir(root).join("guardian.pid"));
+    }
+
+    #[test]
+    fn desired_roundtrip_and_missing_or_corrupt_defaults_false() {
+        let root = temp_root("desired");
+        assert!(!read_desired(&root), "缺失 → false");
+        write_desired(&root, true).unwrap();
+        assert!(read_desired(&root));
+        let s = fs::read_to_string(desired_state_path(&root)).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&s).unwrap();
+        assert_eq!(v["desired"], true, "{s}");
+        assert!(v["updated_ms"].as_i64().unwrap() > 0, "{s}");
+        write_desired(&root, false).unwrap();
+        assert!(!read_desired(&root), "覆盖写 false");
+        fs::write(desired_state_path(&root), "{not json").unwrap();
+        assert!(!read_desired(&root), "损坏 → false");
+    }
+
+    #[test]
+    fn guardian_pid_roundtrip_and_conditional_remove() {
+        let root = temp_root("gpid");
+        assert_eq!(read_guardian_pid(&root), None);
+        write_guardian_pid(&root, 4321).unwrap();
+        assert_eq!(read_guardian_pid(&root), Some(4321));
+        assert_eq!(fs::read_to_string(guardian_pid_path(&root)).unwrap().trim(), "4321");
+        remove_guardian_pid_if(&root, 9999);
+        assert_eq!(read_guardian_pid(&root), Some(4321), "pid 不匹配不动");
+        remove_guardian_pid_if(&root, 4321);
+        assert_eq!(read_guardian_pid(&root), None);
+        fs::write(guardian_pid_path(&root), "garbage").unwrap();
+        assert_eq!(read_guardian_pid(&root), None, "纯文本非法 → None");
     }
 }

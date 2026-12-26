@@ -109,12 +109,14 @@ body{
   display:flex;align-items:center;justify-content:space-between;
   background:var(--sidebar);backdrop-filter:blur(28px) saturate(160%);-webkit-backdrop-filter:blur(28px) saturate(160%);
   border-bottom:var(--border-thin) solid var(--border);
-  padding:0 0 0 14px;user-select:none;-webkit-user-select:none;
+  padding:0 0 0 16px;user-select:none;-webkit-user-select:none;
   position:relative;z-index:60;
 }
-.titlebar-brand{display:flex;align-items:center;gap:var(--sp-2);min-width:0;pointer-events:none}
-.titlebar-brand .tb-logo{width:16px;height:16px;border-radius:var(--radius-control);display:block;flex:0 0 16px;box-shadow:0 1px 4px rgba(0,0,0,.28)}
-.titlebar-brand span{font-size:var(--fs-xs);line-height:var(--lh-xs);font-weight:var(--fw-medium);color:var(--text-2);letter-spacing:.03em;white-space:nowrap}
+/* F7-B3：顶栏左侧只放当前页标题（品牌只在侧栏出现一次） */
+.win-title{
+  font-size:13px;line-height:1;font-weight:var(--fw-medium);color:var(--text);letter-spacing:.01em;
+  white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0;
+}
 .titlebar-actions{display:flex;align-items:stretch;height:100%;flex:0 0 auto}
 .win-btn{
   width:46px;height:100%;display:grid;place-items:center;padding:0;
@@ -168,6 +170,8 @@ input:focus-visible,select:focus-visible{outline:var(--border-thick) solid var(-
 .nav-item.active svg{opacity:1}
 .nav-item .count{margin-left:auto;font-size:var(--fs-2xs);line-height:var(--lh-2xs);background:var(--amber);color:#1b1200;font-weight:var(--fw-bold);border-radius:var(--radius-pill);padding:1px 7px}
 .nav-item .count[hidden]{display:none}
+.nav-item .nav-dot{width:8px;height:8px;border-radius:50%;background:var(--red);flex:0 0 8px;margin-left:auto;box-shadow:0 0 0 3px var(--red-soft)}
+.nav-item .nav-dot[hidden]{display:none}
 .sidebar-foot{margin-top:auto;padding-top:var(--sp-3);border-top:var(--border-thin) solid var(--border)}
 .status-chip{display:flex;align-items:center;gap:var(--sp-2);padding:var(--sp-2) 10px;border-radius:var(--radius-panel);background:var(--card-2);font-size:var(--fs-xs);line-height:var(--lh-xs);color:var(--text-2)}
 .status-chip b{color:var(--text);font-weight:var(--fw-semibold)}
@@ -484,6 +488,51 @@ input.bad{border-color:var(--red)}
 .set-actions .group-msg{font-size:var(--fs-xs);line-height:var(--lh-xs);color:var(--text-2)}
 .set-actions .group-msg.err{color:var(--red)}
 .preview-block{margin:0;padding:var(--sp-3) var(--sp-4);border-top:var(--border-thin) solid var(--border);background:var(--card-2);font-size:var(--fs-xs);line-height:var(--lh-xs);color:var(--text-2);white-space:pre-wrap;word-break:break-word;font-family:ui-monospace,SFMono-Regular,Consolas,monospace;max-height:180px;overflow:auto}
+
+/* ---------- F7-B3：通知渠道卡片 ---------- */
+.channel-list{display:flex;flex-direction:column}
+.channel-card{border-bottom:var(--border-thin) solid var(--border)}
+.channel-card:last-child{border-bottom:none}
+.channel-head{
+  display:flex;align-items:center;gap:var(--sp-2);padding:var(--sp-3) var(--sp-4);
+  cursor:pointer;user-select:none;-webkit-user-select:none;transition:background .15s ease;
+}
+.channel-head:hover{background:var(--card-2)}
+.ch-caret{display:inline-block;width:12px;flex:0 0 12px;font-size:10px;line-height:1;color:var(--text-3);transition:transform .15s ease}
+.channel-card.open .ch-caret{transform:rotate(90deg)}
+.ch-name{font-size:var(--fs-sm);line-height:var(--lh-sm);font-weight:var(--fw-semibold);color:var(--text)}
+.ch-spacer{flex:1}
+.channel-head .ch-toggle{flex:0 0 auto}
+.channel-body{border-top:var(--border-thin) solid var(--border)}
+.channel-body[hidden]{display:none}
+.channel-body .set-row{padding-left:var(--sp-5);padding-right:var(--sp-5)}
+.channel-body .set-row:last-child{border-bottom:none}
+.channel-list + .set-row{border-top:var(--border-thin) solid var(--border)}
+
+/* ---------- F7-B3：分组内说明文字 / 监控未运行横幅 ---------- */
+.set-note{padding:var(--sp-2) var(--sp-4) var(--sp-3);font-size:var(--fs-xs);line-height:var(--lh-xs);color:var(--text-2)}
+.monitor-banner{
+  display:flex;align-items:center;gap:var(--sp-4);padding:var(--sp-3) var(--sp-4);margin-bottom:var(--sp-4);
+  border-color:var(--amber-soft);background:linear-gradient(180deg,var(--amber-soft),transparent),var(--card);
+}
+.monitor-banner[hidden]{display:none}
+.monitor-banner-text{min-width:0}
+.monitor-banner b{display:block;font-size:var(--fs-sm);line-height:var(--lh-sm);font-weight:var(--fw-semibold);color:var(--text)}
+.monitor-banner .sub{display:block;font-size:var(--fs-xs);line-height:var(--lh-xs);color:var(--text-2);margin-top:var(--sp-xxs)}
+.monitor-banner .btn-row{margin:0 0 0 auto;flex:0 0 auto}
+
+/* ---------- F7-B3：应用内更新 ---------- */
+.update-row .ctl{gap:var(--sp-2)}
+.update-status{font-size:var(--fs-sm);line-height:var(--lh-sm);font-weight:var(--fw-semibold);color:var(--accent)}
+.update-err{font-size:var(--fs-xs);line-height:var(--lh-xs);color:var(--red);text-align:right;word-break:break-word}
+.update-notes{
+  margin:var(--sp-1) 0 0;padding:var(--sp-2) var(--sp-3);width:100%;max-height:160px;overflow:auto;
+  white-space:pre-wrap;word-break:break-word;background:var(--card-2);border:var(--border-thin) solid var(--border);
+  border-radius:var(--radius-panel);font-family:inherit;font-size:var(--fs-xs);line-height:var(--lh-xs);color:var(--text-2);text-align:left;
+}
+.update-progress{display:flex;flex-direction:column;gap:var(--sp-1);align-items:flex-end;width:100%}
+.progress{width:100%;max-width:280px;height:8px;border-radius:var(--radius-pill);background:var(--card-2);border:var(--border-thin) solid var(--border);overflow:hidden}
+.progress > i{display:block;height:100%;background:var(--accent);transition:width .2s ease}
 
 /* 开关：原生 checkbox 原位改 CSS 自绘滑块 36×20（shadcn h-5 w-9 + thumb h-4 w-4） */
 .switch{display:inline-flex;align-items:center;gap:var(--sp-2);font-size:var(--fs-sm);line-height:var(--lh-sm);color:var(--text-2);cursor:pointer;user-select:none}
