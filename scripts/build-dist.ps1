@@ -4,8 +4,8 @@ P3d distribution builder for room-watch (portable/green directory + zip).
 ASCII-only on purpose: Windows PowerShell 5.1 reads BOM-less scripts in ANSI.
 
 Output:
-  ..\dist\room-watch-0.2.6-win-x64\            (stage dir, with sha256.txt)
-  ..\dist\room-watch-0.2.6-win-x64.zip         (unless -SkipZip)
+  ..\dist\room-watch-0.2.7-win-x64\            (stage dir, with sha256.txt)
+  ..\dist\room-watch-0.2.7-win-x64.zip         (unless -SkipZip)
 
 Usage (from anywhere):
   powershell -NoProfile -ExecutionPolicy Bypass -File rw\scripts\build-dist.ps1
@@ -27,7 +27,7 @@ $scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $rwRoot = Split-Path -Parent $scriptDir
 $projRoot = Split-Path -Parent $rwRoot
 $distRoot = Join-Path $projRoot "dist"
-$appName = "room-watch-0.2.6-win-x64"
+$appName = "room-watch-0.2.7-win-x64"
 $stage = Join-Path $distRoot $appName
 $zipPath = Join-Path $distRoot ($appName + ".zip")
 
