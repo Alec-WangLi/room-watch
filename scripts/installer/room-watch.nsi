@@ -1,6 +1,6 @@
 ﻿; room-watch NSIS installer (F2b). UTF-8 with BOM (required for Chinese literals); Unicode true.
 ; Build with rw\scripts\build-installer.ps1, which passes:
-;   /DVERSION=0.2.4 /DSTAGE=<stage dir> /DOUTFILE=<temp exe> /DAPP_SIZE_KB=<kb>
+;   /DVERSION=0.2.5 /DSTAGE=<stage dir> /DOUTFILE=<temp exe> /DAPP_SIZE_KB=<kb>
 
 Unicode true
 SetCompressor /SOLID lzma
@@ -9,7 +9,7 @@ SetCompressor /SOLID lzma
 !include "LogicLib.nsh"
 
 !ifndef VERSION
-  !define VERSION "0.2.4"
+  !define VERSION "0.2.5"
 !endif
 !ifndef STAGE
   !error "STAGE is not defined. Pass /DSTAGE=<staging directory>."
