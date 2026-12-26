@@ -2,6 +2,13 @@ import './style.css';
 import { convertFileSrc, invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { getCurrentWindow, type Window as TauriWindow } from '@tauri-apps/api/window';
+import { resolveInitialCollapsed, updateBadgeModel, shouldToastAutoUpdate } from './sidebar-state';
+import { shouldOpenPersonDetail, mergeTargetOptions, renderPreviewText, personRequestKey, shouldCloseDrawerAfterAction } from './person-detail-state';
+import {
+  buildBackendEventFilter, isDateOrderValid, pageSelectionState, toggleManyIds,
+  buildDeleteConfirmText, sumDeleteSummaries,
+} from './events-batch-state';
+import type { UiEventFilter, DeleteSummaryPart } from './events-batch-state';
 
 // ---------------------------------------------------------------- types
 
@@ -68,6 +75,59 @@ type EventRow = {
 
 type CaptureItem = { time: string; jpg: string; mp4: string | null; mp4_pending: boolean; bytes: number };
 type CaptureDay = { date: string; items: CaptureItem[] };
+
+type DeletePreviewDto = {
+  requestedEvents: number;
+  foundEvents: number;
+  deletableEvents: number;
+  skippedInProgressEvents: number;
+  photoCount: number;
+  photoBytes: number;
+  videoCount: number;
+  videoBytes: number;
+  keptReferencedPhotos: number;
+};
+
+type DeleteSummaryDto = DeleteSummaryPart;
+
+type StorageLastCleanup = {
+  lastRunMs: number;
+  trigger: string;
+  removedEvents: number;
+  removedFiles: number;
+  freedBytes: number;
+  keptReferencedFiles: number;
+  failedFiles: number;
+};
+
+type StorageStatsDto = {
+  totalBytes: number;
+  jpgBytes: number;
+  mp4Bytes: number;
+  jpgCount: number;
+  mp4Count: number;
+  orphanJpgCount: number;
+  orphanJpgBytes: number;
+  eventCount: number;
+  maxTotalGb: number;
+  keepDays: number;
+  minFreeGb: number;
+  autoClean: boolean;
+  checkMinutes: number;
+  lastCleanup: StorageLastCleanup | null;
+};
+
+type CleanupRunDto = {
+  ran: boolean;
+  skippedReason: string;
+  removedEvents: number;
+  removedFiles: number;
+  freedBytes: number;
+  keptReferencedFiles: number;
+  failedFiles: number;
+  trigger: string;
+  lastRunMs: number;
+};
 
 type StrangerRow = {
   cluster_id: number;
@@ -154,7 +214,7 @@ type SettingsData = {
   };
   camera: { index: number; source: string | null };
   snapshot: { keep_days: number };
-  storage: { max_total_gb: number };
+  storage: { max_total_gb: number; auto_clean: boolean; min_free_gb: number };
   record: { pre_roll_seconds: number; max_seconds: number };
   vision: {
     low_light_enabled: boolean;
@@ -233,6 +293,11 @@ type AutostartResult = {
 const PAGE = 50;
 const CAPTURE_LIMIT = 500;
 const POLL_MS = 2000;
+let delOptPhotos = true;
+let delOptVideos = true;
+let openMediaEventId: number | null = null;
+let deleteConfirmBusy = false;
+let storageCleanupRunBusy = false;
 
 const TITLES: Record<ViewName, [string, string]> = {
   overview: ['概览', '房间一直有人看着，有事才叫你。'],
@@ -251,6 +316,11 @@ const S = {
   eventsDone: false,
   eventsLoading: false,
   eventsErr: '',
+  eventFilter: { kindCategory: 'all', fromDate: '', toDate: '', query: '' } as UiEventFilter,
+  eventSelectMode: false,
+  selectedEventIds: new Set<number>(),
+  storageStats: null as StorageStatsDto | null,
+  storageCleanupBusy: false,
   captures: [] as CaptureDay[],
   capturesErr: '',
   vision: null as VisionSummary | null,
@@ -505,6 +575,8 @@ function updateStatusUI(): void {
   dot.className = `dot${info.cls === 'online' ? '' : ' ' + info.cls}`;
   const age = S.status && S.status.heartbeat_age_seconds != null ? ` · ${ageText()}` : '';
   $('sidebar-status-text').innerHTML = `<b>${info.text}</b>${esc(age)}`;
+  const statusChip = document.getElementById('sidebar-status');
+  if (statusChip) statusChip.title = `${info.text}${age}`;
 
   const pill = $('status-error-pill');
   const err = S.statusErr || S.status?.error || '';
@@ -535,6 +607,46 @@ function updateStatusUI(): void {
 
   const ver = $('sidebar-version');
   ver.textContent = S.appInfo ? `版本 ${S.appInfo.version}` : 'room-watch';
+  syncUpdateBadge();
+}
+
+// ---------------------------------------------------------------- B1：侧栏手动折叠
+
+const SIDEBAR_COLLAPSED_KEY = 'rw-sidebar-collapsed';
+let sidebarCollapsed = false;
+
+function applySidebarCollapsed(collapsed: boolean, persist: boolean): void {
+  sidebarCollapsed = collapsed;
+  const aside = document.querySelector<HTMLElement>('.sidebar');
+  if (aside) aside.classList.toggle('sidebar-collapsed', collapsed);
+  const btn = document.getElementById('sidebar-toggle');
+  if (btn) {
+    btn.setAttribute('aria-expanded', collapsed ? 'false' : 'true');
+    btn.title = collapsed ? '展开侧边栏' : '收起侧边栏';
+    btn.setAttribute('aria-label', btn.title);
+  }
+  if (persist) {
+    try {
+      localStorage.setItem(SIDEBAR_COLLAPSED_KEY, collapsed ? '1' : '0');
+    } catch {
+      /* storage unavailable: keep in-memory only */
+    }
+  }
+  syncUpdateBadge();
+}
+
+function toggleSidebar(): void {
+  applySidebarCollapsed(!sidebarCollapsed, true);
+}
+
+function initSidebar(): void {
+  let stored: string | null = null;
+  try {
+    stored = localStorage.getItem(SIDEBAR_COLLAPSED_KEY);
+  } catch {
+    stored = null;
+  }
+  applySidebarCollapsed(resolveInitialCollapsed(stored, window.innerWidth), false);
 }
 
 // ---------------------------------------------------------------- F7-B3：监控横幅 / 更新红点
@@ -655,7 +767,8 @@ function renderOverview(): void {
 
   // --- stats
   const totalShots = S.captures.reduce((n, d) => n + d.items.length, 0);
-  const totalBytes = S.captures.reduce((n, d) => n + d.items.reduce((m, i) => m + i.bytes, 0), 0);
+  const captureBytes = S.captures.reduce((n, d) => n + d.items.reduce((m, i) => m + i.bytes, 0), 0);
+  const ss = S.storageStats;
   const todayEvents = st && st.events_today != null ? st.events_today : null;
   const pendingVal = S.vision ? String(S.vision.stranger_pending) : '—';
   const pendingSub = !S.vision || !S.vision.available
@@ -668,7 +781,7 @@ function renderOverview(): void {
   const stats = `<div class="stats">
     <div class="card stat"><div class="k">今日事件</div><div class="v">${todayEvents == null ? '—' : todayEvents}<small>次</small></div><div class="s">${todayEvents == null ? '监控未运行，暂无实时计数' : '来自监控实时状态'}</div></div>
     <div class="card stat"><div class="k">待辨认人物</div><div class="v">${pendingVal}<small>位</small></div><div class="s">${esc(pendingSub)}</div></div>
-    <div class="card stat"><div class="k">抓拍留存</div><div class="v">${totalShots}<small>张</small></div><div class="s">${S.captures.length} 天 · ${esc(fmtBytes(totalBytes))}</div></div>
+    <div class="card stat" id="overview-storage-card"><div class="k">抓拍留存</div><div class="v">${ss ? esc(fmtBytes(ss.totalBytes)) : `${totalShots}<small>张</small>`}</div><div class="s">${ss ? `照片 ${esc(fmtBytes(ss.jpgBytes))} · 录像 ${esc(fmtBytes(ss.mp4Bytes))}` : `${S.captures.length} 天 · ${esc(fmtBytes(captureBytes))}`}</div></div>
   </div>`;
 
   // --- callout (stranger prompt)
@@ -752,49 +865,497 @@ function renderEvents(): void {
     el.innerHTML = '<div class="loading-block">正在加载事件…</div>';
     return;
   }
-  if (S.eventsErr) {
-    el.innerHTML = `<div class="error-block"><b>事件读取失败</b>${esc(S.eventsErr)}<button class="btn small" type="button" data-action="refresh-events">重试</button></div>`;
-    return;
+  const f = S.eventFilter;
+  const draftIds = ['event-filter-kind', 'event-filter-from', 'event-filter-to', 'event-filter-q'] as const;
+  const filterDrafts: Array<[string, string]> = [];
+  for (const id of draftIds) {
+    const cur = document.getElementById(id) as HTMLInputElement | HTMLSelectElement | null;
+    if (cur) filterDrafts.push([id, cur.value]);
   }
-  const toolbar = `<div class="toolbar">
-    <span class="muted">${S.eventsDone ? `共 ${S.events.length} 条` : `已加载 ${S.events.length} 条`}</span>
+  const kindOpts: Array<[UiEventFilter['kindCategory'], string]> = [
+    ['all', '全部类别'],
+    ['owner', '本人'],
+    ['known', '熟人'],
+    ['stranger', '陌生人'],
+  ];
+  const filterBar = `<div class="toolbar event-filter-bar">
+    <select id="event-filter-kind" aria-label="事件类别">${kindOpts.map(([v, t]) => `<option value="${v}"${f.kindCategory === v ? ' selected' : ''}>${t}</option>`).join('')}</select>
+    <input type="date" id="event-filter-from" value="${esc(f.fromDate)}" aria-label="开始日期" title="开始日期">
+    <input type="date" id="event-filter-to" value="${esc(f.toDate)}" aria-label="结束日期" title="结束日期">
+    <input type="text" id="event-filter-q" class="event-q" placeholder="名字/说明" value="${esc(f.query)}">
+    <button class="btn small primary" type="button" data-action="events-apply-filter">筛选</button>
+    <button class="btn small" type="button" data-action="events-reset-filter">重置</button>
     <span class="spacer"></span>
+    <span class="muted">${S.eventsDone ? `共 ${S.events.length} 条` : `已加载 ${S.events.length} 条`}</span>
     <button class="btn small" type="button" data-action="refresh-events">刷新</button>
   </div>`;
 
-  if (S.events.length === 0) {
-    el.innerHTML = `${toolbar}<div class="card empty">
-      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M4 6h16M4 12h16M4 18h10"/></svg>
-      <b>还没有事件记录</b>监控检测到有人进入时，会在这里留下记录。
+  let batchBar = '';
+  if (S.eventSelectMode) {
+    const n = S.selectedEventIds.size;
+    batchBar = `<div class="card batch-bar">
+      <b id="event-selected-count">已选 ${n} 条</b>
+      <label class="batch-chk"><input type="checkbox" id="del-opt-photos"${delOptPhotos ? ' checked' : ''}> 同时删除照片</label>
+      <label class="batch-chk"><input type="checkbox" id="del-opt-videos"${delOptVideos ? ' checked' : ''}> 同时删除录像</label>
+      <button class="btn small" type="button" data-action="events-select-filtered">选择全部筛选结果</button>
+      <button class="btn small" type="button" data-action="events-select-none">全不选</button>
+      <button class="btn small danger" type="button" data-action="events-delete-selected"${n === 0 ? ' disabled' : ''}>删除所选</button>
+      <span class="spacer"></span>
+      <button class="btn small" type="button" data-action="events-toggle-select">完成</button>
     </div>`;
-    return;
+  } else {
+    batchBar = `<div class="toolbar event-batch-entry">
+      <button class="btn small" type="button" data-action="events-toggle-select">批量管理</button>
+      <span class="clean-older"><select id="event-clean-days" aria-label="清理天数"><option value="7">7 天</option><option value="30" selected>30 天</option><option value="90">90 天</option></select><button class="btn small" type="button" id="event-clean-older-btn" data-action="events-clean-older">清理 30 天前</button></span>
+    </div>`;
   }
 
-  const rows = S.events
-    .map((e) => {
-      const promptCls = isPromptEv(e) ? ' row-prompt' : '';
-      const promptChip = isPromptEv(e) ? '<span class="chip amber">身份标记提醒</span>' : '';
-      return `<tr class="clickable${promptCls}" data-action="event-detail" data-id="${e.id}">
-        <td class="time">${esc(fmtDateTime(e.ts_ms))}</td>
+  const errHtml = S.eventsErr
+    ? `<div class="error-block"><b>事件读取失败</b>${esc(S.eventsErr)}<button class="btn small" type="button" data-action="refresh-events">重试</button></div>`
+    : '';
+  const colCount = S.eventSelectMode ? 5 : 4;
+
+  let tableHtml = '';
+  if (!S.eventsErr && (S.events.length > 0 || S.eventSelectMode)) {
+    const headChk = S.eventSelectMode
+      ? '<th class="check-cell"><input type="checkbox" id="event-select-page" aria-label="全选本页"></th>'
+      : '';
+    const rows = S.events.length > 0
+      ? S.events
+          .map((e) => {
+            const promptCls = isPromptEv(e) ? ' row-prompt' : '';
+            const selected = S.selectedEventIds.has(e.id);
+            const selCls = S.eventSelectMode && selected ? ' row-selected' : '';
+            const promptChip = isPromptEv(e) ? '<span class="chip amber">身份标记提醒</span>' : '';
+            const chkCell = S.eventSelectMode
+              ? `<td class="check-cell"><input type="checkbox" data-event-check="${e.id}" aria-label="选择事件 ${e.id}"${selected ? ' checked' : ''}></td>`
+              : '';
+            return `<tr class="clickable${promptCls}${selCls}" data-action="event-detail" data-id="${e.id}">
+        ${chkCell}<td class="time">${esc(fmtDateTime(e.ts_ms))}</td>
         <td class="ev"><b>${esc(eventTitle(e))}</b>${promptChip}</td>
         <td class="name">${personChip(e)}</td>
         <td class="res">${esc(eventResult(e))}</td>
       </tr>`;
-    })
-    .join('');
+          })
+          .join('')
+      : `<tr><td colspan="${colCount}" class="empty-cell">没有符合筛选条件的事件</td></tr>`;
 
-  const more = S.eventsDone
-    ? '<div class="load-more muted">已加载全部</div>'
-    : `<div class="load-more"><button class="btn" type="button" data-action="load-more-events"${S.eventsLoading ? ' disabled' : ''}>${S.eventsLoading ? '加载中…' : '加载更多'}</button></div>`;
-
-  el.innerHTML = `${toolbar}
-    <div class="card" style="overflow:hidden">
+    const more = S.events.length === 0
+      ? ''
+      : S.eventsDone
+        ? '<div class="load-more muted">已加载全部</div>'
+        : `<div class="load-more"><button class="btn" type="button" data-action="load-more-events"${S.eventsLoading ? ' disabled' : ''}>${S.eventsLoading ? '加载中…' : '加载更多'}</button></div>`;
+    tableHtml = `<div class="card" style="overflow:hidden">
       <table class="events">
-        <thead><tr><th>时间</th><th>事件</th><th>人物</th><th>处理</th></tr></thead>
+        <thead><tr>${headChk}<th>时间</th><th>事件</th><th>人物</th><th>处理</th></tr></thead>
         <tbody>${rows}</tbody>
       </table>
     </div>
     ${more}`;
+  } else if (!S.eventsErr) {
+    tableHtml = `<div class="card empty">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M4 6h16M4 12h16M4 18h10"/></svg>
+      <b>还没有事件记录</b>监控检测到有人进入时，会在这里留下记录。
+    </div>`;
+  }
+
+  el.innerHTML = `${filterBar}${batchBar}${errHtml}${tableHtml}`;
+  for (const [id, val] of filterDrafts) {
+    const next = document.getElementById(id) as HTMLInputElement | HTMLSelectElement | null;
+    if (next) next.value = val;
+  }
+  if (S.eventSelectMode) {
+    const hdr = document.getElementById('event-select-page') as HTMLInputElement | null;
+    if (hdr) {
+      const st = pageSelectionState(S.selectedEventIds, S.events.map((e) => e.id));
+      hdr.checked = st.checked;
+      hdr.indeterminate = st.indeterminate;
+    }
+  }
+}
+
+// ---------------------------------------------------------------- B3 events batch & storage helpers
+
+function applyEventFilterInputs(): void {
+  const kindEl = document.getElementById('event-filter-kind') as HTMLSelectElement | null;
+  const fromEl = document.getElementById('event-filter-from') as HTMLInputElement | null;
+  const toEl = document.getElementById('event-filter-to') as HTMLInputElement | null;
+  const qEl = document.getElementById('event-filter-q') as HTMLInputElement | null;
+  const k = kindEl?.value || 'all';
+  const next: UiEventFilter = {
+    kindCategory: (k === 'owner' || k === 'known' || k === 'stranger' ? k : 'all') as UiEventFilter['kindCategory'],
+    fromDate: fromEl?.value || '',
+    toDate: toEl?.value || '',
+    query: qEl?.value || '',
+  };
+  if (!isDateOrderValid(next)) {
+    toast('起始日期不能晚于结束日期');
+    return;
+  }
+  S.eventFilter = next;
+  S.selectedEventIds.clear();
+  S.eventsDone = false;
+  void refreshEventsList();
+}
+
+function resetEventFilter(): void {
+  S.eventFilter = { kindCategory: 'all', fromDate: '', toDate: '', query: '' };
+  const kindEl = document.getElementById('event-filter-kind') as HTMLSelectElement | null;
+  if (kindEl) kindEl.value = 'all';
+  for (const id of ['event-filter-from', 'event-filter-to', 'event-filter-q']) {
+    const el = document.getElementById(id) as HTMLInputElement | null;
+    if (el) el.value = '';
+  }
+  S.selectedEventIds.clear();
+  S.eventsDone = false;
+  void refreshEventsList();
+}
+
+function storageStatsBoxInner(): string {
+  const st = S.storageStats;
+  if (!st) return '<div class="storage-stats-body muted">正在读取存储实况…</div>';
+  const lc = st.lastCleanup;
+  const lastText = !lc
+    ? '尚未执行过自动清理'
+    : `${fmtFull(lc.lastRunMs)} · ${lc.trigger === 'auto' ? '自动定时' : '手动执行'} · 清理事件 ${lc.removedEvents} 条 / 文件 ${lc.removedFiles} 个 / 释放 ${esc(fmtBytes(lc.freedBytes))}`;
+  return `<div class="storage-stats-body">
+    <div class="storage-stats-grid">
+      <div><span class="muted">总占用</span><b>${esc(fmtBytes(st.totalBytes))}</b></div>
+      <div><span class="muted">照片</span><b>${st.jpgCount} 张（${esc(fmtBytes(st.jpgBytes))}）</b></div>
+      <div><span class="muted">录像</span><b>${st.mp4Count} 个（${esc(fmtBytes(st.mp4Bytes))}）</b></div>
+      <div><span class="muted">事件总数</span><b>${st.eventCount} 条</b></div>
+      <div><span class="muted">孤立照片</span><b>${st.orphanJpgCount} 张（${esc(fmtBytes(st.orphanJpgBytes))}）</b></div>
+    </div>
+    <div class="set-hint">孤立照片：无对应事件且未被人物样本引用的照片。</div>
+    <div class="storage-last-run">上次清理：${lastText}</div>
+    <div class="ctl-inline">
+      <button class="btn small${S.storageCleanupBusy ? '' : ' danger'}" type="button" data-action="run-storage-cleanup-now"${S.storageCleanupBusy ? ' disabled' : ''}>${S.storageCleanupBusy ? '清理中…' : '立即按规则清理一次'}</button>
+      <span class="set-hint">当前规则：保留 ${st.keepDays} 天 / 上限 ${st.maxTotalGb} GB / 最小剩余 ${st.minFreeGb} GB（自动清理${st.autoClean ? '已开启' : '已关闭'}，手动执行不受开关限制）</span>
+    </div>
+  </div>`;
+}
+
+function updateStorageStatsDom(): void {
+  const box = document.getElementById('storage-stats-box');
+  if (box) box.innerHTML = storageStatsBoxInner();
+  const card = document.getElementById('overview-storage-card');
+  const st = S.storageStats;
+  if (card && st) {
+    const v = card.querySelector<HTMLElement>('.v');
+    const sub = card.querySelector<HTMLElement>('.s');
+    if (v) v.textContent = fmtBytes(st.totalBytes);
+    if (sub) sub.textContent = `照片 ${fmtBytes(st.jpgBytes)} · 录像 ${fmtBytes(st.mp4Bytes)}`;
+  }
+}
+
+async function loadStorageStats(): Promise<void> {
+  try {
+    S.storageStats = await invoke<StorageStatsDto>('get_storage_stats');
+    updateStorageStatsDom();
+  } catch (e) {
+    console.warn('get_storage_stats failed:', e);
+  }
+}
+
+function closeModalIfDeletedEvent(deletedIds: ReadonlySet<number>): void {
+  if (openMediaEventId != null && deletedIds.has(openMediaEventId) && !$('modal').hidden) {
+    closeModal();
+  }
+}
+
+async function confirmAndDeleteEvents(
+  ids: number[],
+  opts: { deletePhotos: boolean; deleteVideos: boolean },
+): Promise<void> {
+  if (deleteConfirmBusy) {
+    toast('删除确认已在进行中');
+    return;
+  }
+  deleteConfirmBusy = true;
+  try {
+    const uniq = Array.from(new Set(ids.filter((n) => Number.isInteger(n) && n > 0)));
+    if (uniq.length === 0) {
+      toast('请先选择要删除的事件');
+      return;
+    }
+    if (uniq.length > 50000) {
+      toast('一次删除事件过多（最多 50000 条），请缩小范围后重试');
+      return;
+    }
+    let preview: DeletePreviewDto;
+    try {
+      preview = await invoke<DeletePreviewDto>('preview_delete_events', { eventIds: uniq });
+    } catch (e) {
+      toast(`删除预览失败：${String(e)}`);
+      return;
+    }
+    const confirmBase = buildDeleteConfirmText(preview, opts.deletePhotos, opts.deleteVideos);
+    const confirmText = uniq.length > 2000
+      ? `${confirmBase}\n本次将分批处理，跨批共享文件以最终实际删除结果为准`
+      : confirmBase;
+    const ok = await askConfirm('删除事件', confirmText, '移入回收站并删除');
+    if (!ok) return;
+
+    const parts: DeleteSummaryPart[] = [];
+    const doneIds = new Set<number>();
+    let batchErr = '';
+    try {
+      for (let i = 0; i < uniq.length; i += 2000) {
+        const batch = uniq.slice(i, i + 2000);
+        const res = await invoke<DeleteSummaryDto>('delete_events', {
+          eventIds: batch,
+          deletePhotos: opts.deletePhotos,
+          deleteVideos: opts.deleteVideos,
+        });
+        parts.push(res);
+        for (const id of batch) doneIds.add(id);
+      }
+    } catch (e) {
+      batchErr = String(e);
+    }
+    const sum = sumDeleteSummaries(parts);
+    closeModalIfDeletedEvent(doneIds);
+    if (!batchErr) {
+      S.selectedEventIds = toggleManyIds(S.selectedEventIds, uniq, false);
+      S.eventSelectMode = false;
+      S.selectedEventIds.clear();
+    } else {
+      for (const id of doneIds) S.selectedEventIds.delete(id);
+    }
+    if (S.view === 'events') await refreshEventsList();
+    await loadStorageStats();
+    if (batchErr) {
+      toast(`已删除 ${sum.deletedEvents} 条事件后出错：${batchErr}`);
+      return;
+    }
+    let msg = `已删除 ${sum.deletedEvents} 条事件，移入回收站 ${sum.deletedFiles} 个文件（约 ${fmtBytes(sum.bytesMovedToRecycle)}），保留人物引用照片 ${sum.keptReferencedFiles} 张`;
+    if (sum.failedFiles > 0) msg += `；另有 ${sum.failedFiles} 个文件未能移入回收站，已保留在磁盘`;
+    if (sum.skippedInProgressEvents > 0) msg += `；${sum.skippedInProgressEvents} 条事件因录像进行中已跳过`;
+    toast(msg);
+  } finally {
+    deleteConfirmBusy = false;
+  }
+}
+
+async function cleanOlderEvents(): Promise<void> {
+  const sel = document.getElementById('event-clean-days') as HTMLSelectElement | null;
+  const raw = Number(sel?.value || '30');
+  const days = raw === 7 || raw === 30 || raw === 90 ? raw : 30;
+  try {
+    const ids = await invoke<number[]>('list_event_ids', {
+      filter: { kindCategory: null, fromTsMs: null, toTsMs: Date.now() - days * 86400_000, query: null },
+      limit: 20000,
+    });
+    if (!ids.length) {
+      toast('该时间段内没有可清理的事件');
+      return;
+    }
+    await confirmAndDeleteEvents(ids, { deletePhotos: true, deleteVideos: true });
+  } catch (e) {
+    toast(`查询待清理事件失败：${String(e)}`);
+  }
+}
+
+async function selectFilteredEvents(): Promise<void> {
+  try {
+    const ids = await invoke<number[]>('list_event_ids', {
+      filter: buildBackendEventFilter(S.eventFilter),
+      limit: 20000,
+    });
+    S.selectedEventIds = toggleManyIds(S.selectedEventIds, ids, true);
+    toast(ids.length >= 20000 ? `已选中 ${ids.length} 条（已达单次上限 20000 条）` : `已选中 ${ids.length} 条事件`);
+    renderEvents();
+  } catch (e) {
+    toast(`查询筛选结果失败：${String(e)}`);
+  }
+}
+
+async function runStorageCleanupNow(btn: HTMLButtonElement): Promise<void> {
+  if (storageCleanupRunBusy || S.storageCleanupBusy) return;
+  storageCleanupRunBusy = true;
+  try {
+    const ok = await askConfirm(
+      '立即按规则清理',
+      '将立即按当前保留天数与容量上限规则清理存储，直接物理删除文件（不经过回收站、不可恢复）；被人物头像或特征引用的照片会保留。确定执行吗？',
+      '立即清理',
+    );
+    if (!ok) return;
+    S.storageCleanupBusy = true;
+    btn.disabled = true;
+    btn.textContent = '清理中…';
+    updateStorageStatsDom();
+    try {
+      const res = await invoke<CleanupRunDto>('run_auto_cleanup_now');
+      if (!res.ran) {
+        toast(res.skippedReason || '本次清理未执行');
+      } else {
+        toast(`本次清理 ${res.removedEvents} 条事件、${res.removedFiles} 个文件，释放约 ${fmtBytes(res.freedBytes)}`);
+      }
+    } catch (e) {
+      toast(`立即清理失败：${String(e)}`);
+    } finally {
+      S.storageCleanupBusy = false;
+      await loadStorageStats();
+      updateStorageStatsDom();
+    }
+  } finally {
+    storageCleanupRunBusy = false;
+  }
+}
+
+async function runB3Selftest(out: Record<string, boolean>, errors: string[]): Promise<void> {
+  out.storage_stats_ipc_ok = false;
+  out.event_filter_ipc_ok = false;
+  out.event_delete_ipc_roundtrip_ok = false;
+  out.event_batch_select_ui_ok = false;
+  const origView = S.view;
+  const origFilter = { ...S.eventFilter };
+  const origSelectMode = S.eventSelectMode;
+  try {
+    try {
+      const s = await invoke<StorageStatsDto>('get_storage_stats');
+      const set = await invoke<SettingsData>('get_settings');
+      await loadStorageStats();
+      S.storageStats = s;
+      updateStorageStatsDom();
+      switchView('overview');
+      renderOverview();
+      const ovText = $('view-overview').textContent || '';
+      switchView('settings');
+      renderSettings();
+      const setText = $('view-settings').textContent || '';
+      out.storage_stats_ipc_ok =
+        Number.isFinite(s.totalBytes) &&
+        s.totalBytes >= 0 &&
+        typeof s.autoClean === 'boolean' &&
+        typeof s.eventCount === 'number' &&
+        typeof set.storage?.auto_clean === 'boolean' &&
+        typeof set.storage?.min_free_gb === 'number' &&
+        S.storageStats !== null &&
+        !ovText.includes('NaN') &&
+        !setText.includes('NaN') &&
+        Boolean(document.getElementById('storage-stats-box'));
+    } catch (e) {
+      errors.push(`B3 存储统计 IPC 自检异常：${String(e)}`);
+    }
+    if (!out.storage_stats_ipc_ok) errors.push('B3 自检未通过：storage_stats_ipc_ok');
+
+    let diag = '';
+    try {
+      const evs = await invoke<EventRow[]>('list_events', {
+        limit: 50,
+        offset: 0,
+        filter: { kindCategory: 'stranger', fromTsMs: null, toTsMs: null, query: null },
+      });
+      const sentinelFilter = { kindCategory: null, fromTsMs: null, toTsMs: null, query: 'SELFTEST_DELETE_ONLY' };
+      const ids = await invoke<number[]>('list_event_ids', { filter: sentinelFilter, limit: 20000 });
+      const none = await invoke<number[]>('list_event_ids', {
+        filter: { kindCategory: null, fromTsMs: null, toTsMs: null, query: 'NO_MATCH_SELFTEST_999' },
+        limit: 20000,
+      });
+      const dated = await invoke<EventRow[]>('list_events', {
+        limit: 10,
+        offset: 0,
+        filter: buildBackendEventFilter({ kindCategory: 'all', fromDate: '2020-01-01', toDate: '2099-12-31', query: '' }),
+      });
+      out.event_filter_ipc_ok =
+        Array.isArray(evs) &&
+        evs.length > 0 &&
+        evs.every((ev) => ev.kind.startsWith('stranger')) &&
+        Array.isArray(ids) &&
+        ids.length === 2 &&
+        Array.isArray(none) &&
+        none.length === 0 &&
+        Array.isArray(dated);
+
+      if (ids.length === 2) {
+        const preview = await invoke<DeletePreviewDto>('preview_delete_events', { eventIds: ids });
+        const del = await invoke<DeleteSummaryDto>('delete_events', {
+          eventIds: ids,
+          deletePhotos: true,
+          deleteVideos: true,
+        });
+        const after = await invoke<number[]>('list_event_ids', { filter: sentinelFilter, limit: 20000 });
+        out.event_delete_ipc_roundtrip_ok =
+          preview.foundEvents === 2 &&
+          preview.deletableEvents === 2 &&
+          preview.photoCount === 1 &&
+          preview.keptReferencedPhotos === 0 &&
+          del.deletedEvents === 2 &&
+          del.deletedFiles === 1 &&
+          del.failedFiles === 0 &&
+          Array.isArray(after) &&
+          after.length === 0;
+        diag = `preview=${JSON.stringify(preview)} del=${JSON.stringify(del)} after=${JSON.stringify(after)}`;
+      }
+    } catch (e) {
+      errors.push(`B3 筛选/删除 IPC 自检异常：${String(e)}`);
+    }
+    if (!out.event_filter_ipc_ok) errors.push('B3 自检未通过：event_filter_ipc_ok（需使用本批注入哨兵事件的 fixture）');
+    if (!out.event_delete_ipc_roundtrip_ok) errors.push(`B3 自检未通过：event_delete_ipc_roundtrip_ok ${diag}`);
+
+    try {
+      S.eventFilter = { kindCategory: 'all', fromDate: '', toDate: '', query: '' };
+      S.selectedEventIds.clear();
+      S.eventSelectMode = false;
+      closeModal();
+      switchView('events');
+      for (let i = 0; i < 80 && S.eventsLoading; i++) await new Promise((r) => window.setTimeout(r, 25));
+      await refreshEventsList();
+      renderEvents();
+      await nextFrame();
+      const toggleBtn = document.querySelector<HTMLButtonElement>('[data-action="events-toggle-select"]');
+      toggleBtn?.click();
+      const pageIds = S.events.map((e) => e.id);
+      const firstChk = document.querySelector<HTMLInputElement>('[data-event-check]');
+      const draftSentinel = 'B3未提交草稿哨兵';
+      const qBefore = document.getElementById('event-filter-q') as HTMLInputElement | null;
+      if (qBefore) qBefore.value = draftSentinel;
+      let oneOk = false;
+      let pageOk = false;
+      if (firstChk && pageIds.length > 0) {
+        const firstId = Number(firstChk.dataset.eventCheck);
+        firstChk.click();
+        const qAfter = document.getElementById('event-filter-q') as HTMLInputElement | null;
+        const draftKept = qAfter?.value === draftSentinel && S.eventFilter.query === '';
+        oneOk =
+          draftKept &&
+          S.selectedEventIds.has(firstId) &&
+          S.selectedEventIds.size === 1 &&
+          ($('event-selected-count')?.textContent || '').includes('1') &&
+          $('modal').hidden === true &&
+          $('confirm-modal').hidden === true;
+        const hdr = document.getElementById('event-select-page') as HTMLInputElement | null;
+        hdr?.click();
+        pageOk = pageSelectionState(S.selectedEventIds, pageIds).checked === true && S.selectedEventIds.size === pageIds.length;
+      }
+      const qClear = document.getElementById('event-filter-q') as HTMLInputElement | null;
+      if (qClear) qClear.value = '';
+      const exitBtn = document.querySelector<HTMLButtonElement>('[data-action="events-toggle-select"]');
+      exitBtn?.click();
+      renderEvents();
+      const exited =
+        S.eventSelectMode === false &&
+        S.selectedEventIds.size === 0 &&
+        !document.querySelector('[data-event-check]') &&
+        $('modal').hidden === true;
+      out.event_batch_select_ui_ok = Boolean(toggleBtn && oneOk && pageOk && exited);
+    } catch (e) {
+      errors.push(`B3 批量选择 UI 自检异常：${String(e)}`);
+    }
+    if (!out.event_batch_select_ui_ok) errors.push('B3 自检未通过：event_batch_select_ui_ok');
+  } catch (e) {
+    errors.push(`B3 自检协调异常：${String(e)}`);
+  } finally {
+    closeModal();
+    S.eventFilter = origFilter;
+    S.selectedEventIds.clear();
+    S.eventSelectMode = false;
+    switchView(origView);
+    for (let i = 0; i < 80 && S.eventsLoading; i++) await new Promise((r) => window.setTimeout(r, 25));
+    if (origView === 'events') await refreshEventsList();
+    renderAll();
+  }
 }
 
 // ---------------------------------------------------------------- album page
@@ -889,11 +1450,11 @@ function personCardHtml(p: PersonCard, idx: number): string {
     actions.push(`<button class="btn ghost small" type="button" data-action="split-person" data-person-id="${p.person_id}" data-embedding-id="${p.recent_embedding_id}">拆分最近一次</button>`);
   }
   const actionsHtml = actions.length ? `<div class="btn-row">${actions.join('')}</div>` : '';
-  return `<div class="card person${p.kind === 'stranger' ? ' pending' : ''}" data-kind="${esc(p.kind)}" data-person-id="${p.person_id}" data-cluster-id="${p.cluster_id}">
+  return `<div class="card person${p.kind === 'stranger' ? ' pending' : ''}" data-person-card="1" data-kind="${esc(p.kind)}" data-person-id="${p.person_id}" data-cluster-id="${p.cluster_id}">
     <div class="person-head">
       <div class="avatar ${avatarCls}">${face}</div>
       <div>
-        <p class="name">${esc(label)}${unnamed ? '' : ''}</p>
+        <p class="name">${esc(label)}<span class="pd-card-more">详情 ›</span></p>
         <p class="sub">${esc(sub)}</p>
       </div>
     </div>
@@ -1115,6 +1676,7 @@ const INT_RULES: Record<string, [number, number, string]> = {
 };
 const FLOAT_RULES: Record<string, [number, number, string]> = {
   storage_max_total_gb: [1, 1000, '容量上限需在 1–1000 GB 之间'],
+  storage_min_free_gb: [0, 1000, '允许 0–1000 之间的数字'],
   vision_threshold_high: [0.01, 0.99, '高阈值需在 0.01–0.99 之间'],
   vision_threshold_low: [0.01, 0.99, '低阈值需在 0.01–0.99 之间'],
   vision_threshold_cluster: [0.01, 0.99, '聚类阈值需在 0.01–0.99 之间'],
@@ -1174,6 +1736,10 @@ function baselineFor(key: string, s: SettingsData): string | number | boolean {
       return s.snapshot.keep_days;
     case 'storage_max_total_gb':
       return s.storage.max_total_gb;
+    case 'storage_auto_clean':
+      return s.storage.auto_clean;
+    case 'storage_min_free_gb':
+      return s.storage.min_free_gb;
     case 'record_pre_roll_seconds':
       return s.record.pre_roll_seconds;
     case 'record_max_seconds':
@@ -1316,7 +1882,7 @@ function checkboxRow(label: string, key: string, checked: boolean, hint = ''): s
   return `<div class="set-row">
     <div class="lab">${esc(label)}</div>
     <div class="ctl">
-      <div class="ctl-inline"><label class="switch"><input type="checkbox" data-key="${key}"${checked ? ' checked' : ''}> ${checked ? '开启' : '关闭'}</label></div>
+      <div class="ctl-inline"><label class="switch"><input type="checkbox" id="f-${key}" data-key="${key}"${checked ? ' checked' : ''}> ${checked ? '开启' : '关闭'}</label></div>
       ${hint ? `<span class="set-hint">${esc(hint)}</span>` : ''}
       <small class="field-err" data-err-for="${key}"></small>
     </div>
@@ -1461,9 +2027,78 @@ function updateBlockInner(): string {
     </div>`;
 }
 
+type UpdateBadgeModel = ReturnType<typeof updateBadgeModel>;
+
+function applyBadgeModelTo(el: HTMLButtonElement, model: UpdateBadgeModel): void {
+  el.hidden = !model.showBadge;
+  el.textContent = model.badgeText;
+  el.title = model.title;
+}
+
+function currentSidebarBadgeModel(): UpdateBadgeModel {
+  const cur = S.appInfo?.version || S.settings?.version || '';
+  return updateBadgeModel({
+    currentVersion: cur,
+    hasUpdate: S.updateInfo ? !!S.updateInfo.has_update : S.updateDot,
+    latestVersion: S.updateInfo?.latest_version,
+    collapsed: sidebarCollapsed,
+  });
+}
+
+function syncUpdateBadge(): void {
+  const model = currentSidebarBadgeModel();
+  const badge = document.getElementById('sidebar-update-badge') as HTMLButtonElement | null;
+  if (badge) applyBadgeModelTo(badge, model);
+  const entry = document.getElementById('sidebar-update-entry');
+  if (entry) entry.title = model.title;
+  const miniDot = document.getElementById('sidebar-update-mini-dot');
+  if (miniDot) miniDot.hidden = !model.showBadge;
+  const ver = document.getElementById('sidebar-version');
+  if (ver) ver.title = model.title;
+  const modalSub = document.getElementById('update-modal-sub');
+  if (modalSub) {
+    const cur = S.appInfo?.version || S.settings?.version || '—';
+    modalSub.textContent =
+      model.showBadge && S.updateInfo
+        ? `当前版本 ${cur} → 新版本 ${S.updateInfo.latest_version}`
+        : `当前版本 ${cur} · ${S.updateChecking ? '正在检查更新…' : S.updateInfo ? '当前已是最新版本' : '点击「检查更新」查询新版本'}`;
+  }
+}
+
 function refreshUpdateBlock(): void {
   const el = document.getElementById('update-block');
   if (el) el.innerHTML = updateBlockInner();
+  const modalEl = document.getElementById('update-block-modal');
+  if (modalEl) modalEl.innerHTML = updateBlockInner();
+  syncUpdateBadge();
+  syncNavDot();
+}
+
+function openUpdateModal(): void {
+  const m = $('update-modal');
+  m.hidden = false;
+  refreshUpdateBlock();
+}
+
+function closeUpdateModal(): void {
+  $('update-modal').hidden = true;
+  // 仅关闭弹层：后台下载轮询与 update-progress 监听保持运行
+}
+
+function openVersionEntry(): void {
+  const hasUpdate = S.updateInfo ? !!S.updateInfo.has_update : S.updateDot;
+  if (hasUpdate) {
+    openUpdateModal();
+    return;
+  }
+  switchView('settings');
+  window.setTimeout(() => {
+    const block = document.getElementById('update-block');
+    if (!block) return;
+    block.scrollIntoView({ block: 'center', behavior: 'smooth' });
+    block.classList.add('update-highlight');
+    window.setTimeout(() => block.classList.remove('update-highlight'), 1600);
+  }, 60);
 }
 
 function renderSettings(): void {
@@ -1584,10 +2219,13 @@ function renderSettings(): void {
 
   // ---- 存储与录像
   const recordRows = `
-    ${inputRow('抓拍保留天数', 'snapshot_keep_days', 'number', s.snapshot.keep_days, { narrow: true, hint: '1–365 天' })}
-    ${inputRow('容量上限（GB）', 'storage_max_total_gb', 'number', s.storage.max_total_gb, { step: '0.5', narrow: true, hint: '1–1000 GB，超出后按最旧优先清理' })}
+    ${checkboxRow('启用自动清理', 'storage_auto_clean', s.storage.auto_clean, '监控后台定时执行；按保留天数与容量上限物理删除最旧文件（不经回收站），人物头像/识别样本引用的照片自动保留')}
+    ${inputRow('抓拍保留天数', 'snapshot_keep_days', 'number', s.snapshot.keep_days, { narrow: true, hint: '1–365 天，到期后由后台清理（保留人物引用照片）' })}
+    ${inputRow('容量上限（GB）', 'storage_max_total_gb', 'number', s.storage.max_total_gb, { step: '0.5', narrow: true, hint: '1–1000 GB，超出后按最旧优先清理（物理删除）' })}
+    ${inputRow('最小剩余空间（GB）', 'storage_min_free_gb', 'number', s.storage.min_free_gb, { step: '0.5', narrow: true, hint: '0–1000 GB，磁盘剩余空间低于此值时按最旧优先清理；0 表示不按剩余空间触发' })}
     ${inputRow('预录秒数', 'record_pre_roll_seconds', 'number', s.record.pre_roll_seconds, { narrow: true, hint: '0–30 秒，把触发前的画面也录进去' })}
     ${inputRow('单段最长录像（秒）', 'record_max_seconds', 'number', s.record.max_seconds, { narrow: true, hint: '10–600 秒' })}
+    <div id="storage-stats-box" class="storage-stats-box">${storageStatsBoxInner()}</div>
   `;
 
   // ---- 声音
@@ -1763,6 +2401,7 @@ async function saveSettingsGroup(btn: HTMLElement): Promise<void> {
     S.settings = updated;
     S.settingsErr = '';
     renderSettings();
+    void loadStorageStats();
     toast('设置已保存');
   } catch (e) {
     if (msgEl) {
@@ -1945,24 +2584,31 @@ async function installUpdateOnce(): Promise<void> {
 async function doCheckUpdate(manual: boolean): Promise<void> {
   if (S.updateChecking) return;
   if (!manual && S.selftest) return;
-  if (manual) {
-    S.updateChecking = true;
-    S.updateErr = '';
-    refreshUpdateBlock();
-  }
+  S.updateChecking = true;
+  S.updateErr = '';
+  refreshUpdateBlock();
   try {
     const info = await invoke<UpdateInfo>('check_update');
     S.updateInfo = info;
-    if (manual) S.updateErr = '';
-    if (info.has_update) {
-      if (!manual) {
-        S.updateDot = true;
-        syncNavDot();
-        toast(`发现新版本 v${info.latest_version}，可在「设置 → 系统」中更新`);
+    S.updateErr = '';
+    S.updateDot = info.has_update;
+    if (!manual && info.has_update) {
+      let lastToasted = '';
+      try {
+        lastToasted = localStorage.getItem('rw-update-toasted-version') || '';
+      } catch {
+        lastToasted = '';
       }
-    } else if (manual) {
-      S.updateDot = false;
-      syncNavDot();
+      if (shouldToastAutoUpdate(info.has_update, info.latest_version, lastToasted)) {
+        try {
+          localStorage.setItem('rw-update-toasted-version', info.latest_version);
+        } catch {
+          /* storage unavailable */
+        }
+        toast(`发现新版本 v${info.latest_version}，点击左下角版本提示更新`);
+      }
+    } else if (manual && !info.has_update) {
+      toast('当前已是最新版本');
     }
   } catch (e) {
     if (manual) S.updateErr = String(e);
@@ -2737,6 +3383,7 @@ function hookImgFallbacks(root: ParentNode): void {
 }
 
 let toastTimer: number | undefined;
+let updateAutoTimer: number | undefined;
 function toast(msg: string): void {
   const t = $('toast');
   t.textContent = msg;
@@ -2752,7 +3399,8 @@ function fallbackDiv(text: string): HTMLDivElement {
   return d;
 }
 
-function openMedia(o: { jpg: string; mp4: string; title: string; sub: string }): void {
+function openMedia(o: { jpg: string; mp4: string; title: string; sub: string; eventId?: number }): void {
+  openMediaEventId = o.eventId ?? null;
   const modal = $('modal');
   const body = $('modal-body');
   const foot = $('modal-foot');
@@ -2787,6 +3435,10 @@ function openMedia(o: { jpg: string; mp4: string; title: string; sub: string }):
   }
 
   foot.innerHTML = `${
+    o.eventId != null
+      ? `<button class="btn danger small" type="button" data-action="delete-single-event" data-event-id="${o.eventId}">删除此事件</button>`
+      : ''
+  }${
     o.mp4
       ? `<button class="btn" type="button" data-action="open-system" data-path="${esc(o.mp4)}">用系统播放器打开</button>`
       : ''
@@ -2795,9 +3447,712 @@ function openMedia(o: { jpg: string; mp4: string; title: string; sub: string }):
 }
 
 function closeModal(): void {
+  openMediaEventId = null;
   const modal = $('modal');
   modal.hidden = true;
   $('modal-body').innerHTML = '';
+}
+
+// ---------------------------------------------------------------- person detail drawer (B2b)
+
+type PersonSampleDto = {
+  facePath: string;
+  quality: number;
+  source: string;
+  createdAt: number;
+  isBestFace: boolean;
+  eventId: number | null;
+};
+
+type PersonDetailDto = {
+  personId: number;
+  clusterId: number;
+  name: string;
+  rawName: string | null;
+  kind: string;
+  kindCategory: string;
+  hits: number;
+  firstSeen: number;
+  lastSeen: number;
+  bestFacePath: string | null;
+  avatarLocked: boolean;
+  sampleTotal: number;
+  samples: PersonSampleDto[];
+  templateCount: number;
+  templateKinds: string[];
+};
+
+type PersonVoiceRuleView = {
+  isOverride: boolean;
+  text: string;
+  cooldownSeconds: number | null;
+  enabled: boolean;
+  effectiveText: string;
+  defaultText: string;
+};
+
+type VoiceSelector = { name: string | null; kind: string; clusterId: number | null };
+
+const PD = {
+  currentPersonKey: null as string | null,
+  requestSeq: 0,
+  detail: null as PersonDetailDto | null,
+  voiceRule: null as PersonVoiceRuleView | null,
+  previewIndex: 0,
+};
+
+function kindCategoryFor(kind: string): string {
+  if (kind === 'owner' || kind === 'known' || kind === 'stranger') return kind;
+  return kind || 'stranger';
+}
+
+function kindChipInfo(kind: string): { cls: string; text: string } {
+  return PERSON_CHIP[kind] || { cls: 'gray', text: kind || '人物' };
+}
+
+function voiceKindLabel(d: PersonDetailDto): string {
+  if (d.kindCategory === 'owner') return '本人';
+  if (d.kindCategory === 'known') return '熟人';
+  if (d.kindCategory === 'stranger') return '陌生人';
+  return kindChipInfo(d.kind).text;
+}
+
+function personVoiceSelector(d: PersonDetailDto): VoiceSelector {
+  const raw = (d.rawName || '').trim();
+  if (raw) return { name: raw, kind: d.kindCategory || 'stranger', clusterId: null };
+  return { name: null, kind: d.kindCategory || 'stranger', clusterId: d.clusterId };
+}
+
+function applyVoiceRuleView(view: PersonVoiceRuleView, fillInputs: boolean): void {
+  const textEl = $('pd-voice-text') as HTMLTextAreaElement;
+  const cdEl = $('pd-voice-cooldown') as HTMLInputElement;
+  const enEl = $('pd-voice-enabled') as HTMLInputElement;
+  if (fillInputs || document.activeElement !== textEl) textEl.value = view.text || '';
+  if (fillInputs || document.activeElement !== cdEl) {
+    cdEl.value = view.cooldownSeconds == null ? '' : String(view.cooldownSeconds);
+  }
+  if (fillInputs || document.activeElement !== enEl) enEl.checked = Boolean(view.enabled);
+  applyVoiceRuleLabels(view);
+}
+
+function applyVoiceRuleLabels(view: PersonVoiceRuleView): void {
+  ($('pd-voice-text') as HTMLTextAreaElement).placeholder = view.defaultText || '';
+  $('pd-voice-status').textContent = `当前生效文案：「${view.effectiveText || '（空）'}」 · ${view.isOverride ? '当前为个人专属设置' : '当前沿用默认文案'}`;
+}
+
+function readVoiceFormCooldown(): number | null | undefined {
+  const raw = ($('pd-voice-cooldown') as HTMLInputElement).value.trim();
+  if (!raw) return null;
+  const n = Number(raw);
+  if (!Number.isInteger(n) || n < 0 || n > 3600) return undefined;
+  return n;
+}
+
+function closePersonPhotoPreview(): void {
+  $('person-photo-preview').hidden = true;
+}
+
+function closePersonDetail(): void {
+  closePersonPhotoPreview();
+  PD.requestSeq += 1;
+  $('person-drawer').hidden = true;
+  PD.currentPersonKey = null;
+  PD.detail = null;
+  PD.voiceRule = null;
+}
+
+function renderPersonDetail(d: PersonDetailDto, opts?: { refreshInputs?: boolean }): void {
+  const refreshInputs = opts?.refreshInputs !== false;
+  PD.detail = d;
+  const chip = kindChipInfo(d.kind);
+  $('pd-display-name').textContent = d.name;
+  const chipEl = $('pd-kind-chip');
+  chipEl.className = `chip ${chip.cls}`;
+  chipEl.textContent = chip.text;
+
+  const av = $('pd-avatar');
+  const initial = (d.rawName || d.name || '人').slice(0, 1).toUpperCase();
+  if (d.bestFacePath) {
+    av.innerHTML = `<img src="${esc(src(d.bestFacePath))}" alt="">`;
+    const avImg = av.querySelector('img');
+    avImg?.addEventListener('error', () => {
+      av.textContent = initial;
+    });
+  } else {
+    av.textContent = initial;
+  }
+
+  const nameInput = $('pd-name-input') as HTMLInputElement;
+  if (refreshInputs) nameInput.value = d.rawName || '';
+  $('pd-stats-text').textContent = `类别：${chip.text} · 累计出现 ${d.hits} 次`;
+  $('pd-time-text').textContent = `首次出现：${fmtFull(d.firstSeen)} · 最近出现：${fmtFull(d.lastSeen)}`;
+  $('pd-template-text').textContent = `识别模板 ${d.templateCount} 条${d.templateKinds.length ? `（${d.templateKinds.join('、')}）` : ''}；模板库存储特征向量，下方为该人物积累的样本照片`;
+
+  const lockEl = $('pd-avatar-lock') as HTMLInputElement;
+  lockEl.checked = Boolean(d.avatarLocked);
+  lockEl.disabled = !d.bestFacePath;
+
+  $('pd-sample-count').textContent =
+    d.sampleTotal > d.samples.length ? `共 ${d.sampleTotal} 张，最多展示前 500 张（已展示 ${d.samples.length} 张）` : `共 ${d.sampleTotal} 张，展示 ${d.samples.length} 张`;
+  $('pd-sample-hint').textContent = '点击缩略图查看大图；「设为头像」会设为当前头像并自动锁定。';
+  const grid = $('pd-sample-grid');
+  if (!d.samples.length) {
+    grid.innerHTML = '<div class="empty muted">暂无关联样本照片（可在抓拍后或标记后查看）</div>';
+  } else {
+    grid.innerHTML = d.samples
+      .map(
+        (s, i) => `<div class="pd-sample-card${s.isBestFace ? ' is-best' : ''}" data-pd-sample-card="1">
+          <button class="pd-sample-thumb" type="button" data-action="pd-preview-photo" data-index="${i}" title="点击查看大图">
+            <img src="${esc(src(s.facePath))}" alt="样本照片 ${i + 1}" loading="lazy" data-pd-sample-img="1">
+            <span class="pd-img-fallback" hidden>文件已不存在</span>
+          </button>
+          <div class="pd-sample-meta">
+            ${s.isBestFace ? '<span class="chip blue">当前头像</span>' : `<span class="muted">${esc(s.source || '样本')}</span>`}
+            <span class="muted">质量 ${s.quality.toFixed(2)}</span>
+          </div>
+          <button class="btn small${s.isBestFace ? '' : ' primary'}" type="button" data-action="pd-set-avatar" data-face-path="${esc(s.facePath)}">设为头像</button>
+        </div>`,
+      )
+      .join('');
+    grid.querySelectorAll<HTMLImageElement>('img[data-pd-sample-img]').forEach((img) => {
+      img.addEventListener('error', () => {
+        img.style.display = 'none';
+        const fb = img.parentElement?.querySelector<HTMLElement>('.pd-img-fallback');
+        if (fb) fb.hidden = false;
+      });
+    });
+  }
+
+  if (refreshInputs && PD.voiceRule) applyVoiceRuleView(PD.voiceRule, true);
+
+  const mergeOpts = mergeTargetOptions(
+    (S.people?.people ?? []).map((p) => ({
+      personId: p.person_id,
+      clusterId: p.cluster_id,
+      rawName: p.name,
+      name: p.name || '',
+      kindLabel: kindChipInfo(p.kind).text,
+      hits: p.hits,
+    })),
+    d.personId,
+  ).filter((o) => o.clusterId !== d.clusterId);
+  const mergeSel = $('pd-merge-target') as HTMLSelectElement;
+  const prevVal = mergeSel.value;
+  mergeSel.innerHTML = mergeOpts.map((o) => `<option value="${esc(o.key)}">${esc(o.label)}</option>`).join('');
+  if (mergeOpts.some((o) => o.key === prevVal)) mergeSel.value = prevVal;
+  const mergeSubmit = $('pd-merge-submit') as HTMLButtonElement;
+  mergeSubmit.disabled = mergeOpts.length === 0;
+  $('pd-merge-hint').textContent = mergeOpts.length
+    ? '将当前人物的照片特征与识别模板合并进所选目标，源人物卡片将被移除（仅可选已命名人物）。'
+    : '可合并目标需为已命名人物（请先对目标人物标记身份）';
+
+  const p = findPerson(d.personId);
+  const more: string[] = [];
+  if (d.kind === 'stranger') {
+    more.push(`<button class="btn primary small" type="button" data-action="open-mark" data-person-id="${d.personId}">标记/修改身份</button>`);
+    more.push(`<button class="btn ghost small" type="button" data-action="ignore-person" data-person-id="${d.personId}">忽略</button>`);
+    more.push(`<button class="btn ghost small" type="button" data-action="block-person" data-person-id="${d.personId}">拉黑</button>`);
+  } else {
+    more.push(`<button class="btn small" type="button" data-action="open-mark" data-person-id="${d.personId}">增强特征 / 修改身份</button>`);
+  }
+  if (p?.recent_embedding_id != null) {
+    more.push(`<button class="btn ghost small" type="button" data-action="split-person" data-person-id="${d.personId}" data-embedding-id="${p.recent_embedding_id}">拆分最近一次</button>`);
+  }
+  $('pd-more-actions').innerHTML = more.join('') || '<span class="muted">暂无更多操作</span>';
+}
+
+async function openPersonDetail(personId: number, clusterId: number): Promise<void> {
+  const seq = ++PD.requestSeq;
+  const key = personRequestKey(personId, clusterId);
+  PD.currentPersonKey = key;
+  PD.detail = null;
+  PD.voiceRule = null;
+  closePersonPhotoPreview();
+  $('person-drawer').hidden = false;
+  $('pd-display-name').textContent = '正在加载…';
+  $('pd-stats-text').textContent = `人物 #${personId}`;
+  $('pd-time-text').textContent = '';
+  $('pd-template-text').textContent = '模板库存储特征向量；下方为该人物积累的样本照片';
+  $('pd-sample-grid').innerHTML = '<div class="loading-block">正在加载样本…</div>';
+  $('pd-sample-count').textContent = '';
+  ($('pd-merge-target') as HTMLSelectElement).innerHTML = '';
+  $('pd-merge-hint').textContent = '正在加载合并目标…';
+  ($('pd-merge-submit') as HTMLButtonElement).disabled = true;
+  $('pd-voice-status').textContent = '正在加载语音规则…';
+
+  try {
+    const p = findPerson(personId);
+    const raw = p?.name?.trim() || '';
+    const preSelector: VoiceSelector = raw
+      ? { name: raw, kind: kindCategoryFor(p?.kind || 'stranger'), clusterId: null }
+      : { name: null, kind: kindCategoryFor(p?.kind || 'stranger'), clusterId };
+    const [d, initialView] = await Promise.all([
+      invoke<PersonDetailDto>('get_person_detail', { personId, clusterId }),
+      invoke<PersonVoiceRuleView>('get_person_voice_rule', preSelector),
+    ]);
+    if (seq !== PD.requestSeq || PD.currentPersonKey !== key || $('person-drawer').hidden) return;
+    const selector = personVoiceSelector(d);
+    const view =
+      JSON.stringify(selector) === JSON.stringify(preSelector)
+        ? initialView
+        : await invoke<PersonVoiceRuleView>('get_person_voice_rule', selector);
+    if (seq !== PD.requestSeq || PD.currentPersonKey !== key || $('person-drawer').hidden) return;
+    PD.voiceRule = view;
+    renderPersonDetail(d, { refreshInputs: true });
+  } catch (e) {
+    if (seq !== PD.requestSeq || PD.currentPersonKey !== key || $('person-drawer').hidden) return;
+    $('pd-display-name').textContent = '人物详情加载失败';
+    $('pd-sample-grid').innerHTML = `<div class="error-block">${esc(String(e))}</div>`;
+    $('pd-voice-status').textContent = '';
+  }
+}
+
+function renderDetailAfterAvatarRefresh(d: PersonDetailDto): void {
+  renderPersonDetail(d, { refreshInputs: false });
+}
+
+async function applyAvatarChange(facePath: string, lock: boolean, okMsg: string): Promise<boolean> {
+  const d = PD.detail;
+  const key = PD.currentPersonKey;
+  const seq = PD.requestSeq;
+  if (!d || !key || !facePath) return false;
+  try {
+    const next = await invoke<PersonDetailDto>('set_person_avatar', {
+      personId: d.personId,
+      clusterId: d.clusterId,
+      facePath,
+      lock,
+    });
+    if (seq !== PD.requestSeq || PD.currentPersonKey !== key || $('person-drawer').hidden) return false;
+    renderDetailAfterAvatarRefresh(next);
+    toast(okMsg);
+    await refreshPeopleRelated();
+    return true;
+  } catch (e) {
+    toast(`设置头像失败：${String(e)}`);
+    return false;
+  }
+}
+
+async function onAvatarLockChange(cb: HTMLInputElement): Promise<void> {
+  const d = PD.detail;
+  if (!d || !d.bestFacePath) return;
+  const prevLocked = Boolean(d.avatarLocked);
+  const desired = cb.checked;
+  cb.disabled = true;
+  try {
+    const ok = await applyAvatarChange(d.bestFacePath, desired, desired ? '已锁定当前头像' : '已解除头像锁定');
+    if (!ok) cb.checked = prevLocked;
+  } finally {
+    cb.disabled = !PD.detail?.bestFacePath;
+  }
+}
+
+async function refreshDetailAfterRename(
+  personId: number,
+  clusterId: number,
+  newName: string,
+  expectedSeq: number = PD.requestSeq,
+): Promise<boolean> {
+  const key = personRequestKey(personId, clusterId);
+  if (expectedSeq !== PD.requestSeq || PD.currentPersonKey !== key || $('person-drawer').hidden) return false;
+  const raw = newName.trim();
+  const cur = PD.detail;
+  const kind = cur?.kind || 'stranger';
+  const selector: VoiceSelector = raw
+    ? { name: raw, kind: kindCategoryFor(kind), clusterId: null }
+    : { name: null, kind: kindCategoryFor(kind), clusterId };
+  const [nextDetail, nextView] = await Promise.all([
+    invoke<PersonDetailDto>('get_person_detail', { personId, clusterId }),
+    invoke<PersonVoiceRuleView>('get_person_voice_rule', selector),
+  ]);
+  if (expectedSeq !== PD.requestSeq || PD.currentPersonKey !== key || $('person-drawer').hidden) return false;
+  const syncedName = newName.trim() || nextDetail.rawName || '';
+  const mergedDetail: PersonDetailDto = {
+    ...nextDetail,
+    name: syncedName || nextDetail.name,
+    rawName: syncedName || nextDetail.rawName,
+  };
+  PD.voiceRule = nextView;
+  renderPersonDetail(mergedDetail, { refreshInputs: false });
+  ($('pd-name-input') as HTMLInputElement).value = syncedName;
+  applyVoiceRuleLabels(nextView);
+  return true;
+}
+
+async function savePersonName(): Promise<void> {
+  const d = PD.detail;
+  const key = PD.currentPersonKey;
+  const seq = PD.requestSeq;
+  if (!d || !key) return;
+  const newName = ($('pd-name-input') as HTMLInputElement).value.trim();
+  if (!newName) {
+    toast('请填写称呼');
+    return;
+  }
+  const btn = $('pd-name-save') as HTMLButtonElement;
+  btn.disabled = true;
+  try {
+    const res = await invoke<{ name: string }>('rename_person', { personId: d.personId, newName });
+    toast(`已保存名称「${res.name}」`);
+    await refreshPeopleRelated();
+    if (seq === PD.requestSeq && PD.currentPersonKey === key && !$('person-drawer').hidden) {
+      await refreshDetailAfterRename(d.personId, d.clusterId, res.name || newName, seq);
+    }
+  } catch (e) {
+    toast(`保存名称失败：${String(e)}`);
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+async function savePersonVoice(remove: boolean): Promise<void> {
+  const d = PD.detail;
+  const key = PD.currentPersonKey;
+  if (!d || !key) return;
+  const cooldownSeconds = readVoiceFormCooldown();
+  if (cooldownSeconds === undefined) {
+    toast('冷却秒数需为 0–3600 的整数');
+    return;
+  }
+  const text = remove ? '' : ($('pd-voice-text') as HTMLTextAreaElement).value;
+  const enabled = ($('pd-voice-enabled') as HTMLInputElement).checked;
+  const sel = personVoiceSelector(d);
+  try {
+    const view = await invoke<PersonVoiceRuleView>('save_person_voice_rule', {
+      name: sel.name,
+      kind: sel.kind,
+      clusterId: sel.clusterId,
+      text,
+      cooldownSeconds,
+      enabled,
+      remove,
+    });
+    if (PD.currentPersonKey !== key) return;
+    PD.voiceRule = view;
+    applyVoiceRuleView(view, true);
+    toast(remove ? '已恢复默认文案' : '已保存，监控将在几秒内自动生效（无需重启）');
+  } catch (e) {
+    toast(`${remove ? '恢复默认' : '保存'}失败：${String(e)}`);
+  }
+}
+
+async function previewPersonVoice(): Promise<void> {
+  const d = PD.detail;
+  if (!d) return;
+  const btn = $('pd-voice-preview') as HTMLButtonElement;
+  const inputText = ($('pd-voice-text') as HTMLTextAreaElement).value.trim();
+  const baseText = inputText || PD.voiceRule?.effectiveText || PD.voiceRule?.defaultText || '';
+  const text = renderPreviewText(baseText, {
+    name: d.rawName,
+    kindLabel: voiceKindLabel(d),
+    kindCategory: d.kindCategory,
+    hits: d.hits,
+  });
+  if (!text) {
+    toast('没有可试听的文案');
+    return;
+  }
+  btn.disabled = true;
+  btn.textContent = '播报中…';
+  try {
+    const msg = await invoke<string>('preview_voice', { text });
+    toast(msg || `试听播放完成：${text}`);
+  } catch (e) {
+    toast(`试听失败：${String(e)}`);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = '试听';
+  }
+}
+
+async function mergeCurrentPerson(): Promise<void> {
+  const d = PD.detail;
+  if (!d) return;
+  const targetKey = ($('pd-merge-target') as HTMLSelectElement).value;
+  const [tpStr, tcStr] = targetKey.split(':');
+  const targetPersonId = Number(tpStr);
+  const targetClusterId = Number(tcStr);
+  if (!targetPersonId || !targetClusterId) {
+    toast('请选择要合并到的已命名目标人物');
+    return;
+  }
+  const targetOpt = mergeTargetOptions(
+    (S.people?.people ?? []).map((p) => ({
+      personId: p.person_id, clusterId: p.cluster_id, rawName: p.name, name: p.name || '',
+      kindLabel: kindChipInfo(p.kind).text, hits: p.hits,
+    })),
+    d.personId,
+  ).find((o) => o.key === targetKey);
+  const ok = await askConfirm(
+    '合并人物',
+    `将把「${d.name}」的照片特征与识别模板合并进「${targetOpt?.label || targetKey}」，源人物卡片将被移除，历史事件归入目标人物。此操作不可一键撤销，确定继续吗？`,
+    '确认合并',
+  );
+  if (!ok) return;
+  const expectedKey = personRequestKey(d.personId, d.clusterId);
+  try {
+    const res = await invoke<{ movedEmbeddings: number; mergedTemplates: number }>('merge_person', {
+      sourcePersonId: d.personId,
+      sourceClusterId: d.clusterId,
+      targetPersonId,
+      targetClusterId,
+    });
+    toast(`已合并人物：迁移 ${res.movedEmbeddings} 条特征、${res.mergedTemplates} 条模板`);
+    if (shouldCloseDrawerAfterAction(PD.currentPersonKey, expectedKey, $('person-drawer').hidden === true)) {
+      closePersonDetail();
+    }
+    await refreshPeopleRelated();
+    renderOverview();
+  } catch (e) {
+    toast(`合并失败：${String(e)}`);
+  }
+}
+
+function openPersonPhotoPreview(index: number): void {
+  if (!PD.detail || !PD.detail.samples[index]) return;
+  PD.previewIndex = index;
+  renderPersonPhotoPreview();
+  $('person-photo-preview').hidden = false;
+}
+
+function renderPersonPhotoPreview(): void {
+  const d = PD.detail;
+  if (!d || !d.samples.length) {
+    closePersonPhotoPreview();
+    return;
+  }
+  const len = d.samples.length;
+  PD.previewIndex = ((PD.previewIndex % len) + len) % len;
+  const s = d.samples[PD.previewIndex];
+  $('ppv-title').textContent = `样本照片 · ${fmtFull(s.createdAt)}`;
+  $('ppv-counter').textContent = `${PD.previewIndex + 1} / ${len}`;
+  const stage = $('ppv-stage');
+  stage.innerHTML = `<img src="${esc(src(s.facePath))}" alt="样本大图">`;
+  const img = stage.querySelector('img');
+  img?.addEventListener('error', () => {
+    img.replaceWith(fallbackDiv('图片无法加载，文件可能已被清理或不存在。'));
+  });
+  ($('ppv-prev') as HTMLButtonElement).disabled = len < 2;
+  ($('ppv-next') as HTMLButtonElement).disabled = len < 2;
+  $('ppv-event').hidden = s.eventId == null;
+}
+
+function stepPersonPhotoPreview(delta: number): void {
+  if (!PD.detail || PD.detail.samples.length < 2) return;
+  PD.previewIndex += delta;
+  renderPersonPhotoPreview();
+}
+
+async function openEventFromPhotoPreview(): Promise<void> {
+  const sample = PD.detail?.samples[PD.previewIndex];
+  if (!sample || sample.eventId == null) return;
+  const eventId = sample.eventId;
+  closePersonPhotoPreview();
+  closePersonDetail();
+  switchView('events');
+  let row = S.events.find((e) => e.id === eventId);
+  if (!row) {
+    try {
+      const rows = await invoke<EventRow[]>('list_events', { limit: 1000, offset: 0 });
+      row = rows.find((e) => e.id === eventId);
+    } catch {
+      row = undefined;
+    }
+  }
+  if (!row) {
+    toast('该事件可能已被分页过滤，请在事件列表中查看');
+    return;
+  }
+  if (row.snapshot_path || row.video_path || sample.facePath) {
+    openMedia({
+      jpg: row.snapshot_path || sample.facePath || '',
+      mp4: row.video_path || '',
+      title: eventTitle(row),
+      sub: `${fmtFull(row.ts_ms)} · ${eventSub(row)}`,
+      eventId: row.id,
+    });
+  } else {
+    toast('该事件没有抓拍图片或录像');
+  }
+}
+
+async function runPersonDrawerSelftest(out: Record<string, boolean>, errors: string[]): Promise<void> {
+  out.person_detail_ipc_ok = false;
+  out.person_voice_rule_ipc_roundtrip_ok = false;
+  out.person_card_click_drawer_ok = false;
+  out.person_drawer_render_ok = false;
+  out.person_drawer_draft_preserved_ok = false;
+  const origView = S.view;
+  const origFilter = S.peopleFilter;
+  try {
+    const peoplePayload = S.people ?? (await invoke<PeoplePayload>('list_people'));
+    S.people = peoplePayload;
+    const first = (peoplePayload.people || [])[0];
+    if (!first) {
+      errors.push('B2 自检：人物列表为空，无法测试详情抽屉');
+      return;
+    }
+
+    try {
+      const d = await invoke<PersonDetailDto>('get_person_detail', { personId: first.person_id, clusterId: first.cluster_id });
+      out.person_detail_ipc_ok =
+        d.personId === first.person_id &&
+        d.clusterId === first.cluster_id &&
+        Array.isArray(d.samples) &&
+        typeof d.templateCount === 'number' &&
+        typeof d.avatarLocked === 'boolean';
+    } catch (e) {
+      errors.push(`B2 详情 IPC 自检异常：${String(e)}`);
+    }
+
+    try {
+      const d = await invoke<PersonDetailDto>('get_person_detail', { personId: first.person_id, clusterId: first.cluster_id });
+      const sel = personVoiceSelector(d);
+      const original = await invoke<PersonVoiceRuleView>('get_person_voice_rule', sel);
+      let roundtripOk = false;
+      try {
+        await invoke<PersonVoiceRuleView>('save_person_voice_rule', {
+          name: sel.name, kind: sel.kind, clusterId: sel.clusterId,
+          text: '自检专属 {name}', cooldownSeconds: null, enabled: true, remove: false,
+        });
+        const v1 = await invoke<PersonVoiceRuleView>('get_person_voice_rule', sel);
+        await invoke<PersonVoiceRuleView>('save_person_voice_rule', {
+          name: sel.name, kind: sel.kind, clusterId: sel.clusterId,
+          text: '', cooldownSeconds: null, enabled: true, remove: true,
+        });
+        const v2 = await invoke<PersonVoiceRuleView>('get_person_voice_rule', sel);
+        roundtripOk = v1.isOverride === true && v1.text === '自检专属 {name}' && v2.isOverride === false;
+      } finally {
+        if (original.isOverride) {
+          await invoke<PersonVoiceRuleView>('save_person_voice_rule', {
+            name: sel.name, kind: sel.kind, clusterId: sel.clusterId,
+            text: original.text, cooldownSeconds: original.cooldownSeconds, enabled: original.enabled, remove: false,
+          });
+        }
+      }
+      out.person_voice_rule_ipc_roundtrip_ok = roundtripOk;
+    } catch (e) {
+      errors.push(`B2 语音规则 IPC 自检异常：${String(e)}`);
+    }
+
+    // DOM 抽屉测试：切到 people 页派发真实卡片非按钮子元素 click，完成后恢复原视图与筛选。
+    try {
+      S.peopleFilter = 'all';
+      switchView('people');
+      renderPeople();
+      await nextFrame();
+      const card = document.querySelector<HTMLElement>('[data-person-card]');
+      if (!card) {
+        errors.push('B2 抽屉 DOM 自检：未找到人物卡片');
+        return;
+      }
+      const pid = Number(card.dataset.personId || '0');
+      const cid = Number(card.dataset.clusterId || '0');
+      const expected = await invoke<PersonDetailDto>('get_person_detail', { personId: pid, clusterId: cid });
+      const clickTarget =
+        card.querySelector<HTMLElement>('.person-head .name') ||
+        card.querySelector<HTMLElement>('.avatar') ||
+        card;
+      clickTarget.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+
+      const start = Date.now();
+      let opened = false;
+      while (Date.now() - start < 4000) {
+        opened = Boolean(
+          !$('person-drawer').hidden &&
+            PD.detail &&
+            PD.detail.personId === expected.personId &&
+            PD.detail.clusterId === expected.clusterId &&
+            $('pd-sample-grid').querySelectorAll('.pd-sample-card').length === expected.samples.length,
+        );
+        if (opened) break;
+        await new Promise((r) => window.setTimeout(r, 100));
+      }
+      const nameShown = ($('pd-display-name').textContent || '').includes(expected.name);
+      const renderedCount = $('pd-sample-grid').querySelectorAll('.pd-sample-card').length;
+      const voiceIdsOk =
+        Boolean(document.getElementById('pd-voice-text')) &&
+        Boolean(document.getElementById('pd-voice-cooldown')) &&
+        Boolean(document.getElementById('pd-voice-enabled')) &&
+        Boolean(document.getElementById('pd-voice-preview'));
+      const hintHasVars = ($('pd-voice-section').textContent || '').includes('{name}');
+      out.person_drawer_render_ok = opened && renderedCount === expected.samples.length && voiceIdsOk && hintHasVars;
+
+      if (opened && PD.detail) {
+        const detailBefore = PD.detail;
+        const textEl = $('pd-voice-text') as HTMLTextAreaElement;
+        const cdEl = $('pd-voice-cooldown') as HTMLInputElement;
+        const enEl = $('pd-voice-enabled') as HTMLInputElement;
+        const nameEl = $('pd-name-input') as HTMLInputElement;
+        const lockEl = $('pd-avatar-lock') as HTMLInputElement;
+        const savedInputs = { text: textEl.value, cd: cdEl.value, en: enEl.checked, name: nameEl.value };
+        const sentinel = '未保存草稿自检哨兵';
+        try {
+          textEl.value = sentinel;
+          cdEl.value = '123';
+          enEl.checked = !savedInputs.en;
+          nameEl.value = '姓名草稿哨兵';
+          const probeDetail: PersonDetailDto = {
+            ...detailBefore,
+            avatarLocked: !detailBefore.avatarLocked,
+            samples: detailBefore.samples.map((s, i) => ({ ...s, isBestFace: i === 0 ? !s.isBestFace : s.isBestFace })),
+          };
+          renderDetailAfterAvatarRefresh(probeDetail);
+          const lockUpdated = lockEl.checked === Boolean(probeDetail.avatarLocked);
+          const badgeCount = Array.from($('pd-sample-grid').querySelectorAll('.pd-sample-card .chip')).filter((el) => el.textContent === '当前头像').length;
+          const badgesUpdated = badgeCount === probeDetail.samples.filter((s) => s.isBestFace).length;
+          const avatarDraftOk =
+            textEl.value === sentinel &&
+            cdEl.value === '123' &&
+            enEl.checked === !savedInputs.en &&
+            nameEl.value === '姓名草稿哨兵' &&
+            lockUpdated &&
+            badgesUpdated;
+
+          // 模拟保存名称成功后的详情刷新路径（不 invoke rename_person，避免改 fixture）
+          textEl.value = sentinel;
+          nameEl.value = '改名前草稿';
+          const renameName = '自检改名哨兵名';
+          const renameOk = await refreshDetailAfterRename(detailBefore.personId, detailBefore.clusterId, renameName, PD.requestSeq);
+          const renameDraftOk =
+            renameOk &&
+            textEl.value === sentinel &&
+            cdEl.value === '123' &&
+            enEl.checked === !savedInputs.en &&
+            nameEl.value === renameName &&
+            PD.detail?.rawName === renameName &&
+            textEl.placeholder === PD.voiceRule?.defaultText;
+          out.person_drawer_draft_preserved_ok = avatarDraftOk && renameDraftOk;
+        } finally {
+          renderDetailAfterAvatarRefresh(detailBefore);
+          textEl.value = savedInputs.text;
+          cdEl.value = savedInputs.cd;
+          enEl.checked = savedInputs.en;
+          nameEl.value = savedInputs.name;
+        }
+      }
+      if (!out.person_drawer_draft_preserved_ok) errors.push('B2 抽屉头像刷新或改名后刷新保留未保存草稿自检未通过');
+
+      closePersonDetail();
+      const closed = $('person-drawer').hidden === true;
+      out.person_card_click_drawer_ok = opened && nameShown && closed;
+      if (!out.person_card_click_drawer_ok) errors.push('B2 卡片点击打开/关闭抽屉自检未通过');
+      if (!out.person_drawer_render_ok) errors.push('B2 抽屉样本/语音区渲染自检未通过');
+    } catch (e) {
+      errors.push(`B2 抽屉 DOM 自检异常：${String(e)}`);
+    }
+    for (const k of ['person_detail_ipc_ok', 'person_voice_rule_ipc_roundtrip_ok']) {
+      if (!out[k]) errors.push(`B2 自检未通过：${k}`);
+    }
+  } catch (e) {
+    errors.push(`B2 自检协调异常：${String(e)}`);
+  } finally {
+    closePersonDetail();
+    S.peopleFilter = origFilter;
+    switchView(origView);
+    renderPeople();
+  }
 }
 
 // ---------------------------------------------------------------- views & rendering
@@ -2812,7 +4167,14 @@ function renderAll(): void {
 }
 
 function switchView(view: ViewName): void {
+  if (!$('person-drawer').hidden) closePersonDetail();
+  if (S.view === 'events' && view !== 'events') {
+    S.eventSelectMode = false;
+    S.selectedEventIds.clear();
+  }
   S.view = view;
+  if (view === 'overview' || view === 'settings') void loadStorageStats();
+  if (view === 'events' && S.loaded) void refreshEventsList();
   document.querySelectorAll<HTMLElement>('.view').forEach((v) => {
     v.classList.toggle('active', v.id === `view-${view}`);
   });
@@ -2828,6 +4190,7 @@ function switchView(view: ViewName): void {
   if (view === 'settings' && S.updateDot) {
     S.updateDot = false;
     syncNavDot();
+    syncUpdateBadge();
   }
 }
 
@@ -2838,7 +4201,7 @@ async function refreshEventsList(): Promise<void> {
   S.eventsLoading = true;
   renderEvents();
   try {
-    const rows = await invoke<EventRow[]>('list_events', { limit: PAGE, offset: 0 });
+    const rows = await invoke<EventRow[]>('list_events', { limit: PAGE, offset: 0, filter: buildBackendEventFilter(S.eventFilter) });
     S.events = rows;
     S.eventsDone = rows.length < PAGE;
     S.eventsErr = '';
@@ -2857,7 +4220,7 @@ async function loadMoreEvents(): Promise<void> {
   S.eventsLoading = true;
   renderEvents();
   try {
-    const rows = await invoke<EventRow[]>('list_events', { limit: PAGE, offset: S.events.length });
+    const rows = await invoke<EventRow[]>('list_events', { limit: PAGE, offset: S.events.length, filter: buildBackendEventFilter(S.eventFilter) });
     S.events = S.events.concat(rows);
     S.eventsDone = rows.length < PAGE;
     S.eventsErr = '';
@@ -2873,7 +4236,7 @@ async function refreshData(): Promise<void> {
   const evLimit = Math.max(PAGE, S.events.length);
   const [stR, evR, capR, visR, pplR] = await Promise.allSettled([
     invoke<StatusPayload>('get_status'),
-    invoke<EventRow[]>('list_events', { limit: evLimit, offset: 0 }),
+    invoke<EventRow[]>('list_events', { limit: evLimit, offset: 0, filter: buildBackendEventFilter(S.eventFilter) }),
     invoke<CaptureDay[]>('list_captures', { limit: CAPTURE_LIMIT }),
     invoke<VisionSummary>('get_vision_summary'),
     invoke<PeoplePayload>('list_people'),
@@ -2955,9 +4318,121 @@ function nextFrame(): Promise<void> {
   });
 }
 
+function runSidebarSelftest(out: Record<string, boolean>, errors: string[]): void {
+  const aside = document.querySelector<HTMLElement>('.sidebar');
+  const btn = document.getElementById('sidebar-toggle') as HTMLButtonElement | null;
+  const dot = document.getElementById('nav-settings-dot') as HTMLElement | null;
+  let storedOrig: string | null = null;
+  try {
+    storedOrig = localStorage.getItem(SIDEBAR_COLLAPSED_KEY);
+  } catch {
+    storedOrig = null;
+  }
+  const collapsedOrig = sidebarCollapsed;
+
+  const stateConsistent = (expected: boolean): boolean => {
+    let ls: string | null = null;
+    try {
+      ls = localStorage.getItem(SIDEBAR_COLLAPSED_KEY);
+    } catch {
+      ls = null;
+    }
+    return (
+      !!aside &&
+      aside.classList.contains('sidebar-collapsed') === expected &&
+      sidebarCollapsed === expected &&
+      btn?.getAttribute('aria-expanded') === (expected ? 'false' : 'true') &&
+      ls === (expected ? '1' : '0')
+    );
+  };
+
+  try {
+    btn?.click();
+    const step1 = stateConsistent(!collapsedOrig);
+    btn?.click();
+    const step2 = stateConsistent(collapsedOrig);
+    out.sidebar_collapse_toggle_ok = !!(btn && step1 && step2);
+    if (!out.sidebar_collapse_toggle_ok) errors.push('侧栏：折叠切换两次后状态/class/aria-expanded/localStorage 未同步');
+
+    const prevTransition = aside ? aside.style.transition : '';
+    let overflowOk = false;
+    try {
+      if (aside) aside.style.transition = 'none';
+      applySidebarCollapsed(true, false);
+      if (aside) void aside.offsetWidth; // 强制 layout，避免读到 0.2s 宽度过渡起始值
+      overflowOk = !!aside && aside.scrollWidth <= aside.clientWidth + 1;
+    } finally {
+      if (aside) {
+        aside.style.transition = prevTransition;
+        void aside.offsetWidth;
+      }
+    }
+    out.sidebar_collapsed_no_overflow = overflowOk;
+    if (!out.sidebar_collapsed_no_overflow) errors.push('侧栏：折叠态出现横向溢出');
+
+    const dotHiddenOrig = dot ? dot.hidden : true;
+    if (dot) dot.hidden = false;
+    out.nav_dot_not_hidden_by_collapsed_rule = !!dot && getComputedStyle(dot).display !== 'none';
+    if (dot) dot.hidden = dotHiddenOrig;
+    if (!out.nav_dot_not_hidden_by_collapsed_rule) errors.push('侧栏：折叠态下 .nav-dot 被隐藏规则误伤');
+  } catch (e) {
+    out.sidebar_collapse_toggle_ok = false;
+    out.sidebar_collapsed_no_overflow = false;
+    out.nav_dot_not_hidden_by_collapsed_rule = false;
+    errors.push(`侧栏自检异常：${String(e)}`);
+  } finally {
+    applySidebarCollapsed(collapsedOrig, false);
+    try {
+      if (storedOrig === null) localStorage.removeItem(SIDEBAR_COLLAPSED_KEY);
+      else localStorage.setItem(SIDEBAR_COLLAPSED_KEY, storedOrig);
+    } catch {
+      /* ignore */
+    }
+  }
+
+  try {
+    const m = updateBadgeModel({ currentVersion: '0.2.7', hasUpdate: true, latestVersion: '0.2.8', collapsed: false });
+    const tmp = document.createElement('button');
+    applyBadgeModelTo(tmp, m);
+    const ok1 = m.showBadge && m.badgeText === '新版 0.2.8' && !tmp.hidden && tmp.textContent === '新版 0.2.8';
+    applyBadgeModelTo(tmp, updateBadgeModel({ currentVersion: '0.2.7', hasUpdate: false }));
+    out.sidebar_update_badge_render_ok = Boolean(ok1 && tmp.hidden);
+    if (!out.sidebar_update_badge_render_ok) errors.push('侧栏：更新胶囊模型或 DOM 渲染不符合预期');
+  } catch (e) {
+    out.sidebar_update_badge_render_ok = false;
+    errors.push(`侧栏胶囊自检异常：${String(e)}`);
+  }
+
+  const cm = document.getElementById('confirm-modal');
+  const um = document.getElementById('update-modal');
+  const cmHidden = cm ? cm.hidden : true;
+  const umHidden = um ? um.hidden : true;
+  try {
+    if (cm) cm.hidden = false;
+    if (um) um.hidden = false;
+    const cmZ = cm ? Number.parseInt(getComputedStyle(cm).zIndex, 10) : NaN;
+    const umZ = um ? Number.parseInt(getComputedStyle(um).zIndex, 10) : NaN;
+    out.update_modal_layering_ok = Number.isFinite(cmZ) && Number.isFinite(umZ) && cmZ > umZ && cmZ > 40;
+    if (!out.update_modal_layering_ok) errors.push('弹窗层级：#confirm-modal 未高于 #update-modal 或预留抽屉层 40');
+  } catch (e) {
+    out.update_modal_layering_ok = false;
+    errors.push(`弹窗层级自检异常：${String(e)}`);
+  } finally {
+    if (cm) cm.hidden = cmHidden;
+    if (um) um.hidden = umHidden;
+  }
+}
+
 async function sendReady(ok: boolean): Promise<void> {
+  const b1Checks: Record<string, boolean> = {};
+  if (S.selftest) runSidebarSelftest(b1Checks, S.initErrors);
+  const b2Checks: Record<string, boolean> = {};
+  if (S.selftest) await runPersonDrawerSelftest(b2Checks, S.initErrors);
+  const b3Checks: Record<string, boolean> = {};
+  if (S.selftest) await runB3Selftest(b3Checks, S.initErrors);
+  const finalOk = ok && S.initErrors.length === 0;
   const payload = {
-    ok,
+    ok: finalOk,
     title: document.title,
     page: S.view,
     data: {
@@ -2970,6 +4445,9 @@ async function sendReady(ok: boolean): Promise<void> {
       settings_loaded: !!S.settings,
       owner_registered: !!(S.people?.owner.registered),
       onboarded: !!(S.settings && S.settings.ui && S.settings.ui.onboarded),
+      ...b1Checks,
+      ...b2Checks,
+      ...b3Checks,
     },
     errors: S.initErrors,
     ua: navigator.userAgent,
@@ -3061,6 +4539,7 @@ async function initialLoad(): Promise<void> {
   } else {
     S.autostart = { ok: false, enabled: false, message: '读取开机自启失败', error: String(autoR.reason) };
   }
+  await loadStorageStats();
   S.initErrors = errors;
   S.loaded = true;
   if (S.selftestPage && ['overview', 'people', 'album', 'events', 'settings'].includes(S.selftestPage)) {
@@ -3074,6 +4553,11 @@ async function initialLoad(): Promise<void> {
   if (!S.selftest) {
     void maybeAutoResumeMonitor();
     void doCheckUpdate(false);
+    if (!updateAutoTimer) {
+      updateAutoTimer = window.setInterval(() => {
+        void doCheckUpdate(false);
+      }, 6 * 60 * 60 * 1000);
+    }
   }
   // 首次使用指导：非自检模式且尚未完成引导时自动打开（不阻塞 ui_ready）
   if (!S.selftest && S.settings && S.settings.ui && !S.settings.ui.onboarded && !W.open) {
@@ -3153,14 +4637,40 @@ function initEvents(): void {
       settleConfirm(false);
       return;
     }
+    if (target.id === 'update-modal') {
+      closeUpdateModal();
+      return;
+    }
+    if (target.id === 'person-drawer-backdrop') {
+      closePersonDetail();
+      return;
+    }
+    if (target.id === 'person-photo-preview') {
+      closePersonPhotoPreview();
+      return;
+    }
     const nav = target.closest<HTMLElement>('[data-view]');
     if (nav && nav.dataset.view) {
       switchView(nav.dataset.view as ViewName);
       return;
     }
     const actEl = target.closest<HTMLElement>('[data-action]');
-    if (!actEl) return;
+    if (!actEl) {
+      const card = target.closest<HTMLElement>('[data-person-card]');
+      if (card && shouldOpenPersonDetail(target)) {
+        const pid = Number(card.dataset.personId || '0');
+        const cid = Number(card.dataset.clusterId || '0');
+        if (pid > 0 && cid > 0) void openPersonDetail(pid, cid);
+      }
+      return;
+    }
     const action = actEl.dataset.action || '';
+    if (
+      actEl.closest('#person-drawer') &&
+      (action === 'open-mark' || action === 'ignore-person' || action === 'block-person' || action === 'split-person')
+    ) {
+      closePersonDetail();
+    }
     if (action === 'open-media') {
       ev.preventDefault();
       openMedia({
@@ -3181,6 +4691,30 @@ function initEvents(): void {
       }
     } else if (action === 'refresh-people') {
       void refreshPeopleRelated();
+    } else if (action === 'close-person-drawer') {
+      closePersonDetail();
+    } else if (action === 'close-person-preview') {
+      closePersonPhotoPreview();
+    } else if (action === 'pd-preview-photo') {
+      openPersonPhotoPreview(Number(actEl.dataset.index || '0'));
+    } else if (action === 'pd-set-avatar') {
+      void applyAvatarChange(actEl.dataset.facePath || '', true, '已设为头像并锁定');
+    } else if (action === 'pd-save-name') {
+      void savePersonName();
+    } else if (action === 'pd-voice-save') {
+      void savePersonVoice(false);
+    } else if (action === 'pd-voice-reset') {
+      void savePersonVoice(true);
+    } else if (action === 'pd-voice-preview') {
+      void previewPersonVoice();
+    } else if (action === 'pd-merge-submit') {
+      void mergeCurrentPerson();
+    } else if (action === 'person-preview-prev') {
+      stepPersonPhotoPreview(-1);
+    } else if (action === 'person-preview-next') {
+      stepPersonPhotoPreview(1);
+    } else if (action === 'person-preview-event') {
+      void openEventFromPhotoPreview();
     } else if (action === 'open-mark') {
       const p = findPerson(Number(actEl.dataset.personId || '0'));
       if (p) openMarkModal(p);
@@ -3233,6 +4767,14 @@ function initEvents(): void {
       });
     } else if (action === 'check-update') {
       void doCheckUpdate(true);
+    } else if (action === 'toggle-sidebar') {
+      toggleSidebar();
+    } else if (action === 'open-update-modal') {
+      openUpdateModal();
+    } else if (action === 'close-update-modal') {
+      closeUpdateModal();
+    } else if (action === 'sidebar-version-click') {
+      openVersionEntry();
     } else if (action === 'download-update') {
       void doDownloadUpdate();
     } else if (action === 'toggle-autostart') {
@@ -3247,7 +4789,13 @@ function initEvents(): void {
     } else if (action === 'refresh-all') {
       void initialLoad();
     } else if (action === 'event-detail') {
+      if (target.closest('input, button, select, a, .check-cell')) return;
       const id = Number(actEl.dataset.id || '0');
+      if (S.eventSelectMode) {
+        S.selectedEventIds = toggleManyIds(S.selectedEventIds, [id], !S.selectedEventIds.has(id));
+        renderEvents();
+        return;
+      }
       const row = S.events.find((e) => e.id === id);
       if (!row) return;
       if (row.snapshot_path || row.video_path) {
@@ -3256,10 +4804,35 @@ function initEvents(): void {
           mp4: row.video_path || '',
           title: eventTitle(row),
           sub: `${fmtFull(row.ts_ms)} · ${eventSub(row)}`,
+          eventId: row.id,
         });
       } else {
         toast('该事件没有抓拍图片或录像');
       }
+    } else if (action === 'delete-single-event') {
+      ev.preventDefault();
+      ev.stopPropagation();
+      const id = Number(actEl.dataset.eventId || '0');
+      void confirmAndDeleteEvents([id], { deletePhotos: true, deleteVideos: true });
+    } else if (action === 'events-apply-filter') {
+      applyEventFilterInputs();
+    } else if (action === 'events-reset-filter') {
+      resetEventFilter();
+    } else if (action === 'events-toggle-select') {
+      S.eventSelectMode = !S.eventSelectMode;
+      if (!S.eventSelectMode) S.selectedEventIds.clear();
+      renderEvents();
+    } else if (action === 'events-select-none') {
+      S.selectedEventIds.clear();
+      renderEvents();
+    } else if (action === 'events-select-filtered') {
+      void selectFilteredEvents();
+    } else if (action === 'events-delete-selected') {
+      void confirmAndDeleteEvents(Array.from(S.selectedEventIds), { deletePhotos: delOptPhotos, deleteVideos: delOptVideos });
+    } else if (action === 'events-clean-older') {
+      void cleanOlderEvents();
+    } else if (action === 'run-storage-cleanup-now') {
+      void runStorageCleanupNow(actEl as HTMLButtonElement);
     } else if (action === 'open-system') {
       const p = actEl.dataset.path || '';
       if (!p) return;
@@ -3295,9 +4868,34 @@ function initEvents(): void {
 
   document.addEventListener('keydown', (ev) => {
     if (ev.key === 'Escape') {
+      if (!$('confirm-modal').hidden) {
+        settleConfirm(false);
+        return;
+      }
+      if (!$('person-photo-preview').hidden) {
+        closePersonPhotoPreview();
+        return;
+      }
+      if (!$('person-drawer').hidden) {
+        closePersonDetail();
+        return;
+      }
+      if (!$('update-modal').hidden) {
+        closeUpdateModal();
+        return;
+      }
       closeModal();
       closeMarkModal();
       settleConfirm(false);
+    }
+    if ((ev.key === 'ArrowLeft' || ev.key === 'ArrowRight') && !$('person-photo-preview').hidden) {
+      ev.preventDefault();
+      stepPersonPhotoPreview(ev.key === 'ArrowLeft' ? -1 : 1);
+    }
+    if (ev.key === 'Enter' && (ev.target as HTMLElement | null)?.id === 'event-filter-q') {
+      ev.preventDefault();
+      applyEventFilterInputs();
+      return;
     }
     if (ev.key === 'Enter' && S.markTarget && !$('mark-modal').hidden) {
       ev.preventDefault();
@@ -3316,7 +4914,33 @@ function initEvents(): void {
 
   document.addEventListener('change', (ev) => {
     const t = ev.target as HTMLElement | null;
+    if (t instanceof HTMLInputElement && t.hasAttribute('data-event-check')) {
+      const id = Number(t.dataset.eventCheck || '0');
+      S.selectedEventIds = toggleManyIds(S.selectedEventIds, [id], t.checked);
+      renderEvents();
+      return;
+    }
+    if (t instanceof HTMLInputElement && t.id === 'event-select-page') {
+      S.selectedEventIds = toggleManyIds(S.selectedEventIds, S.events.map((e) => e.id), t.checked);
+      renderEvents();
+      return;
+    }
+    if (t instanceof HTMLInputElement && t.id === 'del-opt-photos') {
+      delOptPhotos = t.checked;
+      return;
+    }
+    if (t instanceof HTMLInputElement && t.id === 'del-opt-videos') {
+      delOptVideos = t.checked;
+      return;
+    }
+    if (t instanceof HTMLSelectElement && t.id === 'event-clean-days') {
+      const btn = document.getElementById('event-clean-older-btn');
+      if (btn) btn.textContent = `清理 ${t.value} 天前`;
+    }
     if (t instanceof HTMLSelectElement) syncWizardInput(t);
+    if (t instanceof HTMLInputElement && t.id === 'pd-avatar-lock') {
+      void onAvatarLockChange(t);
+    }
     if (t instanceof HTMLInputElement || t instanceof HTMLSelectElement) {
       updateSettingsDirty(t.closest('.set-group'));
     }
@@ -3407,6 +5031,7 @@ function initTitlebar(): void {
 function init(): void {
   initTheme();
   initTitlebar();
+  initSidebar();
   initEvents();
   void initialLoad();
 }

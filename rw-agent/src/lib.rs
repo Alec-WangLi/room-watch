@@ -7,6 +7,7 @@
 pub mod control;
 pub mod guardian;
 pub mod pipeline;
+pub mod retention_runner;
 pub mod watcher;
 
 pub const VERSION: &str = "0.1.0";

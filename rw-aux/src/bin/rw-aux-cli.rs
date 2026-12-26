@@ -4,14 +4,14 @@ use std::time::Duration;
 
 use rw_aux::autostart;
 use rw_aux::heartbeat::{ping_once, HeartbeatConfig};
-use rw_aux::voice::{say_blocking, VoiceConfig};
+use rw_aux::voice::{forced_say_config, say_blocking, VoiceConfig};
 
 fn usage() -> &'static str {
     "rw-aux-cli —— room-watch 外围工具（语音播报 / 外部心跳 / 开机自启）\n\
 \n\
 用法:\n\
-  rw-aux-cli say --text \"播报内容\" [--config P] [--root DIR] [--json]\n\
-        同步播报一句（SAPI，可听性需人耳确认）；语音关闭/失败返回非 0\n\
+  rw-aux-cli say --text \"播报内容\" [--config P] [--root DIR] [--json] [--force]\n\
+        同步播报一句（SAPI，可听性需人耳确认）；语音关闭返回非 0（--force 仅供试听强制播报）\n\
   rw-aux-cli heartbeat --test [--url URL] [--timeout SECS] [--config P] [--root DIR] [--json]\n\
         发一次心跳 GET（默认用配置 monitor.heartbeat_url / heartbeat_timeout_seconds）\n\
   rw-aux-cli autostart --status | --enable | --disable [--key HKCU\\...] [--value-name N] [--command CMD] [--json]\n\
@@ -51,7 +51,7 @@ fn parse_args(args: &[String]) -> Result<Parsed, String> {
                 Some((n, v)) => (n.to_string(), Some(v.to_string())),
                 None => (rest.to_string(), None),
             };
-            let boolean = matches!(name.as_str(), "json" | "enable" | "disable" | "status" | "test" | "help");
+            let boolean = matches!(name.as_str(), "json" | "enable" | "disable" | "status" | "test" | "help" | "force");
             if boolean {
                 if inline.is_some() {
                     return Err(format!("开关 --{name} 不接受取值"));
@@ -119,7 +119,7 @@ fn cmd_say(p: &Parsed) -> i32 {
             return 1;
         }
     };
-    let cfg = VoiceConfig::from_app_config(&app);
+    let cfg = forced_say_config(&VoiceConfig::from_app_config(&app), p.has("force"));
     let text = p.opt("text").unwrap_or(cfg.text.as_str()).to_string();
     let started = std::time::Instant::now();
     match say_blocking(&cfg, &text) {

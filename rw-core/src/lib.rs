@@ -13,6 +13,7 @@ pub mod outbox;
 pub mod paths;
 pub mod policy;
 pub mod redact;
+pub mod retention;
 pub mod store;
 
 pub use config::{load_config, load_config_with_root, merge_yaml, AppConfig};

@@ -16,6 +16,15 @@ use rw_core::{load_config_with_root, AppConfig, DataPaths};
 use rw_vision::{ClusterConfig, Embedding, PersonKind, StrangerIndex, TemplateStore, EMBED_DIM};
 
 pub mod updater;
+pub mod people;
+pub mod storage_ops;
+pub mod voice_rules;
+
+pub use storage_ops::{
+    build_event_where, delete_events_impl, delete_events_with, get_storage_stats_impl, list_event_ids_impl,
+    list_events_filtered_impl, preview_delete_events_impl, run_auto_cleanup_now_impl, EventFilter, StorageStatsDto,
+};
+pub use rw_core::retention::{CleanupRunDto, DeletePreviewDto, DeleteSummaryDto};
 
 pub const MAX_REPS: usize = 8;
 /// 追加模板时与该身份已有模板的余弦去重阈值（≥ 视为同一张脸，跳过）
@@ -476,58 +485,7 @@ pub fn video_media_state(state: &AppState, raw: &str) -> (Option<String>, bool) 
 }
 
 pub fn list_events_impl(state: &AppState, limit: u32, offset: u32) -> Result<Vec<EventRow>, String> {
-    let db = state.paths.outbox_db();
-    if !db.exists() {
-        return Ok(Vec::new());
-    }
-    let conn = Connection::open_with_flags(&db, OpenFlags::SQLITE_OPEN_READ_ONLY)
-        .map_err(|e| format!("打开事件库失败：{e}"))?;
-    let _ = conn.busy_timeout(Duration::from_millis(2000));
-    let lim = if limit == 0 { 50 } else { limit.min(1000) } as i64;
-    let off = offset as i64;
-    let mut stmt = conn
-        .prepare(
-            "SELECT id, ts_ms, kind, label, name, hits, prompt, snapshot_path, video_path \
-             FROM events ORDER BY ts_ms DESC, id DESC LIMIT ?1 OFFSET ?2",
-        )
-        .map_err(|e| format!("查询事件失败：{e}"))?;
-    let rows = stmt
-        .query_map(rusqlite::params![lim, off], |r| {
-            Ok((
-                r.get::<_, i64>(0)?,
-                r.get::<_, i64>(1)?,
-                r.get::<_, String>(2)?,
-                r.get::<_, String>(3)?,
-                r.get::<_, Option<String>>(4)?,
-                r.get::<_, i64>(5)?,
-                r.get::<_, i64>(6)?,
-                r.get::<_, Option<String>>(7)?,
-                r.get::<_, Option<String>>(8)?,
-            ))
-        })
-        .map_err(|e| format!("查询事件失败：{e}"))?;
-    let mut out = Vec::new();
-    for row in rows {
-        let (id, ts_ms, kind, label, name, hits, prompt, snap, vid) =
-            row.map_err(|e| format!("读取事件失败：{e}"))?;
-        let (video_path, video_pending) = match vid.as_deref() {
-            Some(v) => video_media_state(state, v),
-            None => (None, false),
-        };
-        out.push(EventRow {
-            id,
-            ts_ms,
-            kind,
-            label,
-            name,
-            hits: hits.max(0) as u32,
-            prompt: prompt != 0,
-            snapshot_path: snap.as_deref().and_then(|s| state.safe_media(s)),
-            video_path,
-            video_pending,
-        });
-    }
-    Ok(out)
+    list_events_filtered_impl(state, limit, offset, None)
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1224,6 +1182,9 @@ pub fn mark_person_impl(state: &AppState, req: &MarkPersonReq) -> Result<MarkRes
             if capped {
                 message.push_str(&format!("；已达上限 {TEMPLATE_CAP_PER_IDENTITY} 条"));
             }
+            if let Err(e) = people::migrate_cluster_voice_rule_after_mark(state, req.cluster_id, &name, &tpl_kind_str) {
+                eprintln!("mark_person: 迁移临时语音规则失败（不影响标记）: {e}");
+            }
             Ok(MarkResult {
                 ok: true,
                 action,
@@ -1381,6 +1342,8 @@ pub struct SnapshotSettings {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StorageSettings {
     pub max_total_gb: f64,
+    pub auto_clean: bool,
+    pub min_free_gb: f64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1530,39 +1493,10 @@ fn local_config_path(state: &AppState) -> PathBuf {
 
 /// 只往 `config.local.yaml` 写一个 YAML 叶子键（保留其它键；先写 tmp 再 rename）。
 pub fn write_local_yaml_leaf(state: &AppState, path: &[&str], leaf: Value) -> Result<(), String> {
-    let local = local_config_path(state);
-    let old = if local.is_file() { fs::read(&local).ok() } else { None };
-    let mut doc = match &old {
-        Some(bytes) => {
-            let s = String::from_utf8_lossy(bytes).to_string();
-            if s.trim().is_empty() {
-                Value::Mapping(serde_yaml::Mapping::new())
-            } else {
-                serde_yaml::from_str::<Value>(&s).map_err(|e| format!("解析现有 config.local.yaml 失败：{e}"))?
-            }
-        }
-        None => Value::Mapping(serde_yaml::Mapping::new()),
-    };
-    if doc.is_null() {
-        doc = Value::Mapping(serde_yaml::Mapping::new());
-    }
-    set_yaml_leaf(&mut doc, path, leaf)?;
-    let yaml = format!(
-        "# room-watch 本机覆盖（设置页 / CLI 维护，只包含改动过的键）\n{}",
-        serde_yaml::to_string(&doc).map_err(|e| format!("序列化本地配置失败：{e}"))?
-    );
-    if let Some(parent) = local.parent() {
-        if !parent.as_os_str().is_empty() {
-            let _ = fs::create_dir_all(parent);
-        }
-    }
-    let tmp = local.with_extension("yaml.tmp");
-    fs::write(&tmp, &yaml).map_err(|e| format!("写入临时配置失败：{e}"))?;
-    if fs::rename(&tmp, &local).is_err() {
-        let _ = fs::remove_file(&tmp);
-        fs::write(&local, &yaml).map_err(|e| format!("写入本地配置失败：{e}"))?;
-    }
-    Ok(())
+    rw_core::config::update_local_config(&state.config_path, |doc| {
+        set_yaml_leaf(doc, path, leaf)?;
+        Ok(())
+    })
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1739,7 +1673,7 @@ pub fn get_settings_impl(state: &AppState) -> Result<MaskedSettings, String> {
         },
         camera: CameraSettings { index: y_u64(cfg.camera.as_ref(), "index", 0) as u32, source: cam_source },
         snapshot: SnapshotSettings { keep_days: y_u64(cfg.snapshot.as_ref(), "keep_days", 30) as u32 },
-        storage: StorageSettings { max_total_gb: cfg.storage.max_total_gb },
+        storage: StorageSettings { max_total_gb: cfg.storage.max_total_gb, auto_clean: cfg.storage.auto_clean, min_free_gb: cfg.storage.min_free_gb },
         record: RecordSettings {
             pre_roll_seconds: y_u64(cfg.record.as_ref(), "pre_roll_seconds", 8) as u32,
             max_seconds: y_u64(cfg.record.as_ref(), "max_seconds", 300) as u32,
@@ -1794,6 +1728,8 @@ pub struct SettingsPatch {
     pub camera_source: Option<String>,
     pub snapshot_keep_days: Option<u32>,
     pub storage_max_total_gb: Option<f64>,
+    pub storage_auto_clean: Option<bool>,
+    pub storage_min_free_gb: Option<f64>,
     pub record_pre_roll_seconds: Option<u32>,
     pub record_max_seconds: Option<u32>,
     pub vision_low_light_enabled: Option<bool>,
@@ -1970,6 +1906,15 @@ fn build_patch_updates(patch: &SettingsPatch) -> Result<Vec<(Vec<&'static str>, 
         }
         out.push((vec!["storage", "max_total_gb"], serde_yaml::to_value(v).map_err(|e| e.to_string())?));
     }
+    if let Some(v) = patch.storage_auto_clean {
+        out.push((vec!["storage", "auto_clean"], Value::Bool(v)));
+    }
+    if let Some(v) = patch.storage_min_free_gb {
+        if !v.is_finite() || !(0.0..=1000.0).contains(&v) {
+            return Err("最低空闲容量需在 0–1000 GB 之间".into());
+        }
+        out.push((vec!["storage", "min_free_gb"], serde_yaml::to_value(v).map_err(|e| e.to_string())?));
+    }
     if let Some(v) = patch.record_pre_roll_seconds {
         if v > 30 {
             return Err("预录秒数需在 0–30 之间".into());
@@ -2072,61 +2017,33 @@ pub fn save_settings_impl(state: &AppState, patch: &SettingsPatch) -> Result<Mas
         return Err(format!("未找到主配置文件：{}", state.config_path.display()));
     }
     let main_doc = rw_core::config::read_yaml_doc(&state.config_path)?;
-    let local_path = state
-        .config_path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."))
-        .join(rw_core::config::LOCAL_NAME);
-    let old_local: Option<Vec<u8>> = if local_path.is_file() { fs::read(&local_path).ok() } else { None };
-    let mut new_local = if let Some(bytes) = &old_local {
-        let s = String::from_utf8_lossy(bytes).to_string();
-        if s.trim().is_empty() {
-            Value::Mapping(serde_yaml::Mapping::new())
-        } else {
-            serde_yaml::from_str::<Value>(&s).map_err(|e| format!("解析现有 config.local.yaml 失败：{e}"))?
+    let (prev_doc, written_doc) = rw_core::config::update_local_config(&state.config_path, |cur| {
+        let prev_doc = cur.clone();
+        let mut new_local = if cur.is_null() { Value::Mapping(serde_yaml::Mapping::new()) } else { cur.clone() };
+        for (path, leaf) in &updates {
+            set_yaml_leaf(&mut new_local, path, leaf.clone())?;
         }
-    } else {
-        Value::Mapping(serde_yaml::Mapping::new())
-    };
-    if new_local.is_null() {
-        new_local = Value::Mapping(serde_yaml::Mapping::new());
-    }
-    for (path, leaf) in &updates {
-        set_yaml_leaf(&mut new_local, path, leaf.clone())?;
-    }
-
-    // full candidate validation before touching disk
-    let mut cand = serde_yaml::to_value(AppConfig::default()).map_err(|e| format!("默认配置序列化失败：{e}"))?;
-    rw_core::config::merge_in_place(&mut cand, main_doc);
-    rw_core::config::merge_in_place(&mut cand, new_local.clone());
-    rw_core::config::normalize_paths_yaml(&mut cand, &state.root);
-    let parsed: AppConfig = serde_yaml::from_value(cand).map_err(|e| format!("配置校验失败：{e}"))?;
-    if parsed.vision.thresholds.low > parsed.vision.thresholds.high {
-        return Err("阈值不合法：低阈值不能大于高阈值".into());
-    }
-
-    let yaml = format!(
-        "# room-watch 本机覆盖（设置页 / CLI 维护，只包含改动过的键）\n{}",
-        serde_yaml::to_string(&new_local).map_err(|e| format!("序列化本地配置失败：{e}"))?
-    );
-    let tmp = local_path.with_extension("yaml.tmp");
-    fs::write(&tmp, &yaml).map_err(|e| format!("写入临时配置失败：{e}"))?;
-    if fs::rename(&tmp, &local_path).is_err() {
-        let _ = fs::remove_file(&tmp);
-        fs::write(&local_path, &yaml).map_err(|e| format!("写入本地配置失败：{e}"))?;
-    }
+        // full candidate validation before touching disk（锁内基于最新树校验）
+        let mut cand = serde_yaml::to_value(AppConfig::default()).map_err(|e| format!("默认配置序列化失败：{e}"))?;
+        rw_core::config::merge_in_place(&mut cand, main_doc.clone());
+        rw_core::config::merge_in_place(&mut cand, new_local.clone());
+        rw_core::config::normalize_paths_yaml(&mut cand, &state.root);
+        let parsed: AppConfig = serde_yaml::from_value(cand).map_err(|e| format!("配置校验失败：{e}"))?;
+        if parsed.vision.thresholds.low > parsed.vision.thresholds.high {
+            return Err("阈值不合法：低阈值不能大于高阈值".into());
+        }
+        *cur = new_local.clone();
+        Ok((prev_doc, new_local))
+    })?;
     if let Err(e) = load_config_with_root(&state.config_path, Some(&state.root)) {
-        // restore previous local config
-        match &old_local {
-            Some(bytes) => {
-                let _ = fs::write(&local_path, bytes);
+        // 仅当磁盘仍是本次写入内容才恢复，绝不用陈旧备份覆盖并发新写。
+        let _ = rw_core::config::update_local_config(&state.config_path, |cur| {
+            if *cur == written_doc {
+                *cur = prev_doc;
             }
-            None => {
-                let _ = fs::remove_file(&local_path);
-            }
-        }
-        return Err(format!("配置写入后校验失败，已恢复原配置：{e}"));
+            Ok(())
+        });
+        return Err(format!("配置写入后校验失败，已条件恢复原配置：{e}"));
     }
     get_settings_impl(state)
 }

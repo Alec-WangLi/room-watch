@@ -1,5 +1,6 @@
 //! 陌生人聚类（SQLite）：代表向量 max-cosine 归并 + 质量加权质心 + 事件去重 + 3 次提醒一次
 use std::path::Path;
+use std::time::Duration;
 use rusqlite::{params, Connection, OptionalExtension};
 use crate::matcher::{Embedding, EMBED_DIM};
 
@@ -73,7 +74,8 @@ CREATE TABLE IF NOT EXISTS clusters(
   last_seen INTEGER NOT NULL,
   hits INTEGER NOT NULL DEFAULT 0,
   last_hit_at INTEGER,
-  prompted_at INTEGER
+  prompted_at INTEGER,
+  avatar_locked INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS cluster_reps(
   cluster_id INTEGER NOT NULL,
@@ -96,6 +98,165 @@ CREATE TABLE IF NOT EXISTS embeddings(
 
 fn e2s<E: std::fmt::Display>(e: E) -> String {
     e.to_string()
+}
+
+/// 幂等检查并补齐 `clusters.avatar_locked` 列（老库无损迁移）。
+pub fn ensure_avatar_schema(conn: &Connection) -> Result<(), String> {
+    let (found_table, has_col): (bool, bool) = {
+        let mut stmt = conn.prepare("PRAGMA table_info(clusters)").map_err(e2s)?;
+        let rows = stmt
+            .query_map([], |r| r.get::<_, String>(1))
+            .map_err(e2s)?;
+        let mut found = false;
+        let mut has = false;
+        for r in rows {
+            found = true;
+            if r.map_err(e2s)? == "avatar_locked" {
+                has = true;
+            }
+        }
+        (found, has)
+    };
+    if found_table && !has_col {
+        conn.execute_batch("ALTER TABLE clusters ADD COLUMN avatar_locked INTEGER NOT NULL DEFAULT 0")
+            .map_err(e2s)?;
+    }
+    Ok(())
+}
+
+/// 在指定连接（或事务）内把源人物（含其全部源簇）合并进目标人物的目标簇。
+/// 先迁 embeddings 再删源 reps/clusters，最后仅在源 person 无残留簇时删源 person。
+/// 返回迁移的 embeddings 行数。跨库（outbox/templates）由调用方统一协调事务。
+pub fn merge_person_into(
+    conn: &Connection,
+    source_person_id: i64,
+    source_cluster_id: i64,
+    target_person_id: i64,
+    target_cluster_id: i64,
+) -> Result<usize, String> {
+    ensure_avatar_schema(conn)?;
+    if source_person_id == target_person_id || source_cluster_id == target_cluster_id {
+        return Err("源人物与目标人物不能相同".into());
+    }
+    let (dst_face, dst_q, _dst_lock, dst_hits, dst_first, dst_last, dst_hit_at): (Option<String>, f32, bool, i64, i64, i64, Option<i64>) = conn
+        .query_row(
+            "SELECT best_face_path, best_quality, avatar_locked, hits, first_seen, last_seen, last_hit_at FROM clusters WHERE id=?1 AND person_id=?2",
+            params![target_cluster_id, target_person_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)),
+        )
+        .optional()
+        .map_err(e2s)?
+        .ok_or_else(|| "目标人物簇不存在或不属于目标人物".to_string())?;
+
+    let src_rows: Vec<(i64, Option<String>, f32, i64, i64, i64, Option<i64>)> = {
+        let mut stmt = conn
+            .prepare("SELECT id, best_face_path, best_quality, hits, first_seen, last_seen, last_hit_at FROM clusters WHERE person_id=?1")
+            .map_err(e2s)?;
+        let rows = stmt
+            .query_map(params![source_person_id], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?))
+            })
+            .map_err(e2s)?;
+        let mut v = Vec::new();
+        for r in rows {
+            v.push(r.map_err(e2s)?);
+        }
+        v
+    };
+    if !src_rows.iter().any(|r| r.0 == source_cluster_id) {
+        return Err("源人物簇不存在或不属于源人物".into());
+    }
+
+    let mut src_hits = 0i64;
+    let mut first_seen = dst_first;
+    let mut last_seen = dst_last;
+    let mut last_hit_at = dst_hit_at;
+    let mut src_best: Option<(String, f32)> = None;
+    for r in &src_rows {
+        src_hits += r.3;
+        first_seen = first_seen.min(r.4);
+        last_seen = last_seen.max(r.5);
+        if let Some(t) = r.6 {
+            last_hit_at = Some(last_hit_at.map(|cur| cur.max(t)).unwrap_or(t));
+        }
+        if let Some(p) = r.1.as_ref().filter(|p| !p.trim().is_empty()) {
+            if src_best.as_ref().map(|b| r.2 > b.1).unwrap_or(true) {
+                src_best = Some((p.clone(), r.2));
+            }
+        }
+    }
+    let (best_face, best_q) = match dst_face.as_ref().filter(|p| !p.trim().is_empty()) {
+        Some(_) => (dst_face.clone(), dst_q),
+        None => match src_best {
+            Some((p, q)) => (Some(p), q),
+            None => (dst_face.clone(), dst_q),
+        },
+    };
+    let new_hits = dst_hits + src_hits;
+
+    let moved = conn
+        .execute(
+            "UPDATE embeddings SET person_id=?1, cluster_id=?2 \
+             WHERE person_id=?3 OR cluster_id IN (SELECT id FROM clusters WHERE person_id=?3)",
+            params![target_person_id, target_cluster_id, source_person_id],
+        )
+        .map_err(e2s)?;
+
+    let mut reps: Vec<(Embedding, f32)> = Vec::new();
+    {
+        let mut stmt = conn
+            .prepare("SELECT vec, quality FROM embeddings WHERE cluster_id=?1 ORDER BY quality DESC, created_at DESC, id ASC")
+            .map_err(e2s)?;
+        let rows = stmt
+            .query_map(params![target_cluster_id], |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, f32>(1)?)))
+            .map_err(e2s)?;
+        for r in rows {
+            let (b, q) = r.map_err(e2s)?;
+            let e = blob_to_emb(&b);
+            if reps.iter().any(|(cur, _)| cur.cosine(&e) > 0.999) {
+                continue;
+            }
+            reps.push((e, q));
+            if reps.len() >= MAX_REPS {
+                break;
+            }
+        }
+    }
+    if reps.is_empty() {
+        if let Some(cb) = conn
+            .query_row("SELECT centroid FROM clusters WHERE id=?1", params![target_cluster_id], |r| r.get::<_, Vec<u8>>(0))
+            .optional()
+            .map_err(e2s)?
+        {
+            reps.push((blob_to_emb(&cb), 0.5));
+        }
+    }
+    let centroid = StrangerIndex::recompute_centroid(&reps);
+    conn.execute("DELETE FROM cluster_reps WHERE cluster_id=?1", params![target_cluster_id]).map_err(e2s)?;
+    for (i, (rv, rq)) in reps.iter().enumerate() {
+        conn.execute(
+            "INSERT INTO cluster_reps(cluster_id, idx, vec, quality) VALUES(?1, ?2, ?3, ?4)",
+            params![target_cluster_id, i as i64, vec_to_blob(rv), rq],
+        )
+        .map_err(e2s)?;
+    }
+    conn.execute(
+        "UPDATE clusters SET centroid=?1, best_quality=?2, best_face_path=?3, hits=?4, first_seen=?5, last_seen=?6, last_hit_at=?7 WHERE id=?8",
+        params![vec_to_blob(&centroid), best_q, best_face, new_hits, first_seen, last_seen, last_hit_at, target_cluster_id],
+    )
+    .map_err(e2s)?;
+
+    for r in &src_rows {
+        conn.execute("DELETE FROM cluster_reps WHERE cluster_id=?1", params![r.0]).map_err(e2s)?;
+        conn.execute("DELETE FROM clusters WHERE id=?1", params![r.0]).map_err(e2s)?;
+    }
+    let remaining_src: i64 = conn
+        .query_row("SELECT COUNT(*) FROM clusters WHERE person_id=?1", params![source_person_id], |r| r.get(0))
+        .map_err(e2s)?;
+    if remaining_src == 0 {
+        conn.execute("DELETE FROM persons WHERE id=?1", params![source_person_id]).map_err(e2s)?;
+    }
+    Ok(moved)
 }
 
 fn vec_to_blob(e: &Embedding) -> Vec<u8> {
@@ -124,7 +285,9 @@ pub struct StrangerIndex {
 
 impl StrangerIndex {
     fn init(conn: Connection, cfg: ClusterConfig) -> Result<Self, String> {
+        conn.busy_timeout(Duration::from_secs(5)).map_err(e2s)?;
         conn.execute_batch(SCHEMA).map_err(e2s)?;
+        ensure_avatar_schema(&conn)?;
         Ok(Self { conn, cfg })
     }
 
@@ -287,7 +450,13 @@ impl StrangerIndex {
                     prompt = true;
                 }
                 let centroid = Self::recompute_centroid(&reps);
-                let (best_q2, best_path2) = if quality > best_q {
+                let avatar_locked: bool = self
+                    .conn
+                    .query_row("SELECT avatar_locked FROM clusters WHERE id=?1", params![cid], |r| r.get(0))
+                    .unwrap_or(false);
+                let (best_q2, best_path2) = if best_path.is_none() && face_path.is_some() {
+                    (quality, face_path.clone())
+                } else if !avatar_locked && quality > best_q {
                     (quality, face_path.clone().or(best_path.clone()))
                 } else {
                     (best_q, best_path.clone())
@@ -450,8 +619,19 @@ impl StrangerIndex {
                 .collect();
             let centroid = Self::recompute_centroid(&reps);
             self.store_reps(old_cid, &reps)?;
-            let best_q = remaining[0].1;
-            let best_path = remaining[0].2.clone();
+            let (cur_q, cur_path, locked): (f32, Option<String>, bool) = self
+                .conn
+                .query_row(
+                    "SELECT best_quality, best_face_path, avatar_locked FROM clusters WHERE id=?1",
+                    params![old_cid],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .unwrap_or((0.0, None, false));
+            let (best_q, best_path) = if locked && cur_path.is_some() {
+                (cur_q, cur_path)
+            } else {
+                (remaining[0].1, remaining[0].2.clone())
+            };
             self.conn
                 .execute(
                     "UPDATE clusters SET centroid=?1, best_quality=?2, best_face_path=?3 WHERE id=?4",
@@ -566,11 +746,170 @@ impl StrangerIndex {
         Ok(out)
     }
 
+    /// 合并人物（独立视觉库事务）；跨库原子协调请使用 `merge_person_into(conn, ...)`。
+    pub fn merge_person_into(&mut self, source_person_id: i64, source_cluster_id: i64, target_person_id: i64, target_cluster_id: i64) -> Result<usize, String> {
+        let tx = self.conn.transaction().map_err(e2s)?;
+        let n = merge_person_into(&tx, source_person_id, source_cluster_id, target_person_id, target_cluster_id)?;
+        tx.commit().map_err(e2s)?;
+        Ok(n)
+    }
+
     pub fn person_kind(&self, person_id: i64) -> Option<String> {
         self.conn
             .query_row("SELECT kind FROM persons WHERE id=?1", params![person_id], |r| r.get::<_, String>(0))
             .optional()
             .ok()
             .flatten()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    fn test_cfg() -> ClusterConfig {
+        ClusterConfig { cluster_threshold: 0.6, prompt_after_hits: 3, hit_dedup_ms: 1000 }
+    }
+
+    fn emb(dim: usize, extra: f32) -> Embedding {
+        let mut e = Embedding([0.0; EMBED_DIM]);
+        e.0[dim] = 1.0;
+        if extra != 0.0 {
+            e.0[(dim + 1) % EMBED_DIM] = extra;
+        }
+        e.l2_normalized()
+    }
+
+    fn meta(q: f32, path: &str) -> ObserveMeta {
+        ObserveMeta { quality: q, source: "test".into(), face_path: Some(path.to_string()) }
+    }
+
+    fn tmp_db(tag: &str) -> std::path::PathBuf {
+        static N: AtomicUsize = AtomicUsize::new(0);
+        let n = N.fetch_add(1, Ordering::SeqCst);
+        std::env::temp_dir().join(format!("rw-vis-{}-{}-{}.db", std::process::id(), tag, n))
+    }
+
+    #[test]
+    fn avatar_schema_migration_is_idempotent_on_legacy_db() {
+        let path = tmp_db("mig");
+        let _ = std::fs::remove_file(&path);
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE persons(id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL, name TEXT, created_at INTEGER NOT NULL);
+                 CREATE TABLE clusters(id INTEGER PRIMARY KEY AUTOINCREMENT, person_id INTEGER NOT NULL, centroid BLOB NOT NULL, best_face_path TEXT, best_quality REAL NOT NULL DEFAULT 0, first_seen INTEGER NOT NULL, last_seen INTEGER NOT NULL, hits INTEGER NOT NULL DEFAULT 0, last_hit_at INTEGER, prompted_at INTEGER);",
+            ).unwrap();
+        }
+        let mut idx = StrangerIndex::open(&path, test_cfg()).unwrap();
+        ensure_avatar_schema(&idx.conn).unwrap();
+        ensure_avatar_schema(&idx.conn).unwrap();
+        let n: i64 = idx.conn.query_row(
+            "SELECT COUNT(*) FROM pragma_table_info('clusters') WHERE name='avatar_locked'",
+            [], |r| r.get(0),
+        ).unwrap();
+        assert_eq!(n, 1, "迁移后且重复执行只有 1 个 avatar_locked 列");
+        let u = idx.observe(&emb(1, 0.0), meta(0.5, "a.jpg"), 1000).unwrap();
+        assert!(u.created);
+        let locked: bool = idx.conn.query_row("SELECT avatar_locked FROM clusters WHERE id=?1", params![u.cluster_id], |r| r.get(0)).unwrap();
+        assert!(!locked, "新建簇默认不锁定");
+        drop(idx);
+        let _ = std::fs::remove_file(&path);
+        let _ = Duration::from_secs(1);
+    }
+
+    #[test]
+    fn locked_avatar_respects_observe_unlock_and_null_fill() {
+        let mut idx = StrangerIndex::open_in_memory(test_cfg()).unwrap();
+        let u1 = idx.observe(&emb(2, 0.0), meta(0.5, "p1.jpg"), 1000).unwrap();
+        idx.conn.execute("UPDATE clusters SET avatar_locked=1 WHERE id=?1", params![u1.cluster_id]).unwrap();
+        idx.observe(&emb(2, 0.02), meta(0.99, "p2.jpg"), 10_000).unwrap();
+        let p: Option<String> = idx.conn.query_row("SELECT best_face_path FROM clusters WHERE id=?1", params![u1.cluster_id], |r| r.get(0)).unwrap();
+        assert_eq!(p.as_deref(), Some("p1.jpg"), "锁定后高质量 observe 不覆盖头像");
+
+        idx.conn.execute("UPDATE clusters SET avatar_locked=0 WHERE id=?1", params![u1.cluster_id]).unwrap();
+        idx.observe(&emb(2, 0.03), meta(0.97, "p3.jpg"), 20_000).unwrap();
+        let p2: Option<String> = idx.conn.query_row("SELECT best_face_path FROM clusters WHERE id=?1", params![u1.cluster_id], |r| r.get(0)).unwrap();
+        assert_eq!(p2.as_deref(), Some("p3.jpg"), "解锁后恢复质量优先覆盖");
+
+        idx.conn.execute("UPDATE clusters SET avatar_locked=1, best_face_path=NULL WHERE id=?1", params![u1.cluster_id]).unwrap();
+        idx.observe(&emb(2, 0.01), meta(0.7, "first-fill.jpg"), 30_000).unwrap();
+        let p3: Option<String> = idx.conn.query_row("SELECT best_face_path FROM clusters WHERE id=?1", params![u1.cluster_id], |r| r.get(0)).unwrap();
+        assert_eq!(p3.as_deref(), Some("first-fill.jpg"), "锁定但头像 NULL 时允许首次填入");
+    }
+
+    #[test]
+    fn split_respects_locked_best_face() {
+        let mut idx = StrangerIndex::open_in_memory(test_cfg()).unwrap();
+        let u1 = idx.observe(&emb(3, 0.0), meta(0.5, "keep.jpg"), 1000).unwrap();
+        let u2 = idx.observe(&emb(3, 0.03), meta(0.95, "new-high.jpg"), 10_000).unwrap();
+        idx.conn.execute("UPDATE clusters SET avatar_locked=1, best_face_path='keep.jpg', best_quality=0.5 WHERE id=?1", params![u1.cluster_id]).unwrap();
+        let emb_ids: Vec<i64> = {
+            let mut s = idx.conn.prepare("SELECT id FROM embeddings WHERE cluster_id=?1 ORDER BY quality DESC").unwrap();
+            let rows = s.query_map(params![u1.cluster_id], |r| r.get(0)).unwrap();
+            rows.map(|r| r.unwrap()).collect()
+        };
+        idx.split(emb_ids[0]).unwrap();
+        let p: Option<String> = idx.conn.query_row("SELECT best_face_path FROM clusters WHERE id=?1", params![u1.cluster_id], |r| r.get(0)).unwrap();
+        assert_eq!(p.as_deref(), Some("keep.jpg"), "split 重建时不覆盖锁定头像");
+        let _ = u2;
+    }
+
+    #[test]
+    fn merge_person_into_moves_embeddings_recomputes_and_cleans_source() {
+        let mut idx = StrangerIndex::open_in_memory(test_cfg()).unwrap();
+        let s1 = idx.observe(&emb(10, 0.0), meta(0.6, "src1.jpg"), 1000).unwrap();
+        let s2 = idx.observe(&emb(10, 0.05), meta(0.8, "src2.jpg"), 2000).unwrap();
+        assert_eq!(s1.cluster_id, s2.cluster_id);
+        // 源人物下再放一个额外簇，验证多源簇一并迁入
+        let extra_cid: i64 = {
+            idx.conn.execute("INSERT INTO clusters(person_id, centroid, best_face_path, best_quality, first_seen, last_seen, hits, last_hit_at) VALUES(?1, ?2, NULL, 0.4, 1500, 1500, 1, 1500)", params![s1.person_id, vec_to_blob(&emb(10, 0.0))]).unwrap();
+            let cid = idx.conn.last_insert_rowid();
+            idx.insert_embedding(s1.person_id, Some(cid), &emb(10, 0.08), &meta(0.4, "src-extra.jpg"), 1500).unwrap();
+            cid
+        };
+        let d1 = idx.observe(&emb(20, 0.0), meta(0.5, "dst.jpg"), 500).unwrap();
+        idx.conn.execute("UPDATE clusters SET avatar_locked=1 WHERE id=?1", params![d1.cluster_id]).unwrap();
+        let before_total: i64 = idx.conn.query_row("SELECT COUNT(*) FROM embeddings", [], |r| r.get(0)).unwrap();
+
+        let moved = idx.merge_person_into(s1.person_id, s1.cluster_id, d1.person_id, d1.cluster_id).unwrap();
+        assert_eq!(moved, 3, "源人物下 3 条 embeddings 全部迁到目标簇");
+        assert!(idx.person_kind(s1.person_id).is_none(), "源 person 已删除");
+        let src_left: i64 = idx.conn.query_row("SELECT COUNT(*) FROM clusters WHERE person_id=?1 OR id=?2", params![s1.person_id, extra_cid], |r| r.get(0)).unwrap();
+        assert_eq!(src_left, 0, "源簇全部清理");
+        let reps_src: i64 = idx.conn.query_row("SELECT COUNT(*) FROM cluster_reps WHERE cluster_id=?1 OR cluster_id=?2", params![s1.cluster_id, extra_cid], |r| r.get(0)).unwrap();
+        assert_eq!(reps_src, 0, "源代表向量已清理");
+
+        let total_after: i64 = idx.conn.query_row("SELECT COUNT(*) FROM embeddings", [], |r| r.get(0)).unwrap();
+        assert_eq!(total_after, before_total, "合并不丢任何 embedding 行");
+        let dst_emb: i64 = idx.conn.query_row("SELECT COUNT(*) FROM embeddings WHERE cluster_id=?1 AND person_id=?2", params![d1.cluster_id, d1.person_id], |r| r.get(0)).unwrap();
+        assert_eq!(dst_emb, 4, "目标簇包含原 1 条 + 迁入 3 条");
+        let misowned: i64 = idx.conn.query_row("SELECT COUNT(*) FROM embeddings WHERE cluster_id=?1 AND person_id<>?2", params![d1.cluster_id, d1.person_id], |r| r.get(0)).unwrap();
+        assert_eq!(misowned, 0);
+
+        let (face, lock, hits, first, last): (Option<String>, bool, i64, i64, i64) = idx.conn.query_row(
+            "SELECT best_face_path, avatar_locked, hits, first_seen, last_seen FROM clusters WHERE id=?1",
+            params![d1.cluster_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        ).unwrap();
+        assert_eq!(face.as_deref(), Some("dst.jpg"), "目标非空头像与锁定保留");
+        assert!(lock);
+        assert_eq!(hits, 4);
+        assert_eq!(first, 500);
+        assert_eq!(last, 2000);
+        let reps_n: i64 = idx.conn.query_row("SELECT COUNT(*) FROM cluster_reps WHERE cluster_id=?1", params![d1.cluster_id], |r| r.get(0)).unwrap();
+        assert!(reps_n >= 2 && reps_n <= MAX_REPS as i64, "代表向量重算且在上限内: {reps_n}");
+        let cent_len: i64 = idx.conn.query_row("SELECT LENGTH(centroid) FROM clusters WHERE id=?1", params![d1.cluster_id], |r| r.get(0)).unwrap();
+        assert_eq!(cent_len as usize, EMBED_DIM * 4);
+
+        // 目标头像为空时采用源最佳头像
+        let s_a = idx.observe(&emb(30, 0.0), meta(0.88, "src-best.jpg"), 3000).unwrap();
+        let d_b = idx.observe(&emb(40, 0.0), meta(0.4, "tmp.jpg"), 3000).unwrap();
+        idx.conn.execute("UPDATE clusters SET best_face_path=NULL WHERE id=?1", params![d_b.cluster_id]).unwrap();
+        idx.merge_person_into(s_a.person_id, s_a.cluster_id, d_b.person_id, d_b.cluster_id).unwrap();
+        let face2: Option<String> = idx.conn.query_row("SELECT best_face_path FROM clusters WHERE id=?1", params![d_b.cluster_id], |r| r.get(0)).unwrap();
+        assert_eq!(face2.as_deref(), Some("src-best.jpg"), "目标空头像时取源头像");
     }
 }

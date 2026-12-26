@@ -396,6 +396,70 @@ pub fn load_agent_settings(
     })
 }
 
+// ---------------------------------------------------------------- 语音配置热重载（可测纯状态机）
+
+type FileFp = (PathBuf, Option<u64>, Option<u64>);
+
+#[derive(Default)]
+pub struct VoiceReloadState {
+    last_good_fp: Option<Vec<FileFp>>,
+    last_bad_fp: Option<Vec<FileFp>>,
+}
+
+#[derive(Debug)]
+pub enum VoiceReloadEvent {
+    Changed(rw_aux::voice::VoiceConfig),
+    Unchanged,
+    Failed(String),
+    SkippedFailed,
+}
+
+/// 主配置文件 + 同目录 `config.local.yaml` 的 mtime（ns）+ len 指纹。
+pub fn voice_config_files_fingerprint(config_path: &Path) -> Vec<FileFp> {
+    let dir = config_path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+    [config_path.to_path_buf(), dir.join(rw_core::config::LOCAL_NAME)]
+        .into_iter()
+        .map(|p| {
+            let meta = fs::metadata(&p).ok();
+            let len = meta.as_ref().map(|m| m.len());
+            let mtime = meta
+                .and_then(|m| m.modified().ok())
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_nanos() as u64);
+            (p, mtime, len)
+        })
+        .collect()
+}
+
+/// 指纹变化时调用 `loader`；失败保留旧配置且同一失败指纹只报告一次 Failed，修复（指纹再变）后重试。
+pub fn poll_voice_config<F>(
+    config_path: &Path,
+    state: &mut VoiceReloadState,
+    mut loader: F,
+) -> VoiceReloadEvent
+where
+    F: FnMut() -> Result<rw_aux::voice::VoiceConfig, String>,
+{
+    let fp = voice_config_files_fingerprint(config_path);
+    if state.last_good_fp.as_ref() == Some(&fp) {
+        return VoiceReloadEvent::Unchanged;
+    }
+    if state.last_bad_fp.as_ref() == Some(&fp) {
+        return VoiceReloadEvent::SkippedFailed;
+    }
+    match loader() {
+        Ok(cfg) => {
+            state.last_good_fp = Some(fp);
+            state.last_bad_fp = None;
+            VoiceReloadEvent::Changed(cfg)
+        }
+        Err(e) => {
+            state.last_bad_fp = Some(fp);
+            VoiceReloadEvent::Failed(e)
+        }
+    }
+}
+
 // ---------------------------------------------------------------- outbox 投递
 
 /// outbox payload → 通知 Message（图片/视频按当前磁盘状态读取）。
@@ -437,7 +501,32 @@ pub fn process_due_once(
         }
         let n = items.len();
         for item in &items {
-            let msg = payload_to_message(&item.payload());
+            let payload = item.payload();
+            if payload["kind"].as_str() == Some("video") {
+                let now = rw_core::now_ms();
+                let ready = payload["video_path"]
+                    .as_str()
+                    .filter(|s| !s.trim().is_empty())
+                    .map(PathBuf::from)
+                    .map(|p| {
+                        let mut rec_name = p.as_os_str().to_os_string();
+                        rec_name.push(".recording");
+                        let rec_marker = PathBuf::from(rec_name);
+                        p.is_file()
+                            && fs::metadata(&p).map(|m| m.len() > 0).unwrap_or(false)
+                            && !rw_core::retention::is_recording_active(&rec_marker, now)
+                    })
+                    .unwrap_or(false);
+                if !ready {
+                    // 关联录像已被清理/删除计划取消或仍在录制：标记非 pending 终态，绝不降级发纯文字。
+                    let reason = "关联录像不存在或已清理，跳过补发视频通知";
+                    outbox.mark_result(item.id, &DeliveryResult::permanent(reason), now)?;
+                    logger.info(&format!("outbox id={} {reason}", item.id));
+                    total += 1;
+                    continue;
+                }
+            }
+            let msg = payload_to_message(&payload);
             let res = match build_channel(&item.channel, notify, transport.clone()) {
                 Ok(ch) => ch.send(&msg),
                 Err(e) => DeliveryResult::permanent(e),
@@ -793,6 +882,15 @@ pub fn run_watcher(opts: &WatcherOptions) -> ExitOutcome {
         None
     };
 
+    // B3a：后台自动清理（dry-run 不启动；15s 初始延迟避免影响短时测试/启动期产物；RAII guard 随会话退出停线程）
+    let _storage_cleanup_guard = if !settings.dry_run {
+        Some(crate::retention_runner::spawn_storage_cleanup(
+            root, &settings.config_path, crate::retention_runner::DEFAULT_INITIAL_DELAY, None,
+        ))
+    } else {
+        None
+    };
+
     let mut gate = MotionGate::new(settings.media.gate.clone());
     let mut tracker = TriggerTracker::new(settings.media.detector.trigger_frames);
     let mut recorder = Recorder::new(settings.media.record.clone());
@@ -812,6 +910,7 @@ pub fn run_watcher(opts: &WatcherOptions) -> ExitOutcome {
     let mut backoff = settings.reconnect_seconds;
     let loop_start = Instant::now();
     let mut last_status_write: Option<Instant> = None;
+    let mut voice_reload = VoiceReloadState::default();
     let finite = is_finite_source(&settings.source);
 
     #[allow(unused_assignments)]
@@ -942,12 +1041,26 @@ pub fn run_watcher(opts: &WatcherOptions) -> ExitOutcome {
                                                 last_error = Some(format!("模板库热重载失败: {e}"));
                                                 logger.warn(&last_error.clone().unwrap());
                                             }
-                                            if rw_aux::voice::should_speak_alert(&voice_cfg, &o.kind, o.face_detected) {
-                                                match voice.speak(&voice_cfg.text) {
+                                            let current_voice_cfg = voice.config_snapshot();
+                                            if rw_aux::voice::should_speak_alert(&current_voice_cfg, &o.kind, o.face_detected) {
+                                                let decision = rw_aux::voice::resolve_voice_decision(
+                                                    &current_voice_cfg,
+                                                    &rw_aux::voice::VoiceIdentity {
+                                                        kind: &o.kind,
+                                                        name: o.name.as_deref(),
+                                                        cluster_id: o.cluster_id,
+                                                        hits: o.hits as u64,
+                                                    },
+                                                );
+                                                match if decision.enabled && !decision.text.is_empty() {
+                                                    voice.speak_with(&decision.text, &decision.dedup_key, Some(decision.cooldown_seconds))
+                                                } else {
+                                                    rw_aux::voice::SpeakOutcome::Disabled
+                                                } {
                                                     rw_aux::voice::SpeakOutcome::Queued => {
                                                         logger.info(&format!(
                                                             "voice queued kind={} face={} text={:?}",
-                                                            o.kind, o.face_detected, voice_cfg.text
+                                                            o.kind, o.face_detected, decision.text
                                                         ));
                                                     }
                                                     rw_aux::voice::SpeakOutcome::Cooldown => {
@@ -1010,6 +1123,19 @@ pub fn run_watcher(opts: &WatcherOptions) -> ExitOutcome {
                         .map(|t| t.elapsed() >= Duration::from_millis(STATUS_INTERVAL_MS))
                         .unwrap_or(true);
                     if due_status {
+                        match poll_voice_config(&settings.config_path, &mut voice_reload, || {
+                            let app = rw_core::load_config_with_root(&settings.config_path, Some(root))?;
+                            Ok(rw_aux::voice::VoiceConfig::from_app_config(&app))
+                        }) {
+                            VoiceReloadEvent::Changed(new_cfg) => {
+                                voice.update_config(new_cfg);
+                                logger.info("voice config hot-reloaded from config files");
+                            }
+                            VoiceReloadEvent::Failed(e) => {
+                                logger.warn(&format!("语音配置热重载失败，保留旧配置：{e}"));
+                            }
+                            VoiceReloadEvent::Unchanged | VoiceReloadEvent::SkippedFailed => {}
+                        }
                         let now = rw_core::now_ms();
                         let st = mk_status(
                             pid,
@@ -1176,6 +1302,56 @@ pub fn run_watcher(opts: &WatcherOptions) -> ExitOutcome {
 mod tests {
     use super::*;
     use crate::pipeline::test_support::temp_root;
+
+    #[test]
+    fn voice_config_hot_reload_fingerprint_bad_yaml_and_retry() {
+        use rw_aux::voice::VoiceConfig;
+        use std::cell::Cell;
+        let dir = temp_root("voice_hot_reload");
+        fs::create_dir_all(&dir).unwrap();
+        let main = dir.join("config.yaml");
+        let local = dir.join("config.local.yaml");
+        fs::write(&main, "voice:\n  enabled: false\n  text: 初始文案\n").unwrap();
+        let mut state = VoiceReloadState::default();
+        let calls = Cell::new(0usize);
+        let mut loader = || {
+            calls.set(calls.get() + 1);
+            let app = rw_core::load_config_with_root(&main, Some(&dir))?;
+            Ok(VoiceConfig::from_app_config(&app))
+        };
+        match poll_voice_config(&main, &mut state, &mut loader) {
+            VoiceReloadEvent::Changed(c) => {
+                assert!(!c.enabled);
+                assert_eq!(c.text, "初始文案");
+            }
+            other => panic!("首次应加载: {:?}", std::mem::discriminant(&other)),
+        }
+        assert!(matches!(poll_voice_config(&main, &mut state, &mut loader), VoiceReloadEvent::Unchanged));
+        assert_eq!(calls.get(), 1, "同指纹不重复加载");
+
+        fs::write(&local, "voice:\n  enabled: true\n  text: 新文案一二\n").unwrap();
+        match poll_voice_config(&main, &mut state, &mut loader) {
+            VoiceReloadEvent::Changed(c) => {
+                assert!(c.enabled);
+                assert_eq!(c.text, "新文案一二");
+            }
+            _ => panic!("local 修改后应重载"),
+        }
+
+        fs::write(&local, "voice:\n  enabled: [unclosed\n").unwrap();
+        match poll_voice_config(&main, &mut state, &mut loader) {
+            VoiceReloadEvent::Failed(e) => assert!(!e.is_empty()),
+            _ => panic!("坏 YAML 应返回 Failed"),
+        }
+        assert!(matches!(poll_voice_config(&main, &mut state, &mut loader), VoiceReloadEvent::SkippedFailed));
+        assert_eq!(calls.get(), 3, "首次 + local 变更 + 坏文件各一次；坏指纹第二次不重试");
+        fs::write(&local, "voice:\n  enabled: false\n  text: 修复后文案\n").unwrap();
+        match poll_voice_config(&main, &mut state, &mut loader) {
+            VoiceReloadEvent::Changed(c) => assert_eq!(c.text, "修复后文案"),
+            _ => panic!("修复后应重载成功"),
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn rec_watch_does_not_enter_hold_when_recording_not_started() {
@@ -1453,5 +1629,80 @@ mod desired_state_tests {
         assert_eq!(read_guardian_pid(&root), None);
         fs::write(guardian_pid_path(&root), "garbage").unwrap();
         assert_eq!(read_guardian_pid(&root), None, "纯文本非法 → None");
+    }
+
+    struct OutboxMockTransport {
+        json_calls: std::sync::atomic::AtomicUsize,
+        multipart_calls: std::sync::atomic::AtomicUsize,
+        form_calls: std::sync::atomic::AtomicUsize,
+    }
+    impl OutboxMockTransport {
+        fn total(&self) -> usize {
+            self.json_calls.load(Ordering::SeqCst)
+                + self.multipart_calls.load(Ordering::SeqCst)
+                + self.form_calls.load(Ordering::SeqCst)
+        }
+    }
+    fn mock_ok_json(body: &str) -> rw_core::notify::HttpResponse {
+        rw_core::notify::HttpResponse { status: 200, body: body.to_string() }
+    }
+    impl Transport for OutboxMockTransport {
+        fn post_json(&self, _url: &str, _body: &Value, _t: u64) -> Result<rw_core::notify::HttpResponse, String> {
+            self.json_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(mock_ok_json("{\"errcode\":0}"))
+        }
+        fn post_form(&self, _url: &str, _fields: &[(String, String)], _t: u64) -> Result<rw_core::notify::HttpResponse, String> {
+            self.form_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(mock_ok_json("{\"errcode\":0}"))
+        }
+        fn post_multipart(&self, _url: &str, _field: &str, _filename: &str, _ct: &str, _data: &[u8], _t: u64) -> Result<rw_core::notify::HttpResponse, String> {
+            self.multipart_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(mock_ok_json("{\"errcode\":0,\"media_id\":\"media-1\"}"))
+        }
+    }
+
+    #[test]
+    fn outbox_worker_skips_missing_video_without_text_fallback_and_sends_existing_video() {
+        use rw_core::config::NotifyConfig;
+        use rw_core::outbox::{Outbox, OutboxSettings, OutboxStatus};
+        use std::sync::atomic::AtomicUsize;
+        let root = temp_root("outbox_video_guard");
+        fs::create_dir_all(&root).unwrap();
+        let ob = Outbox::open_in_memory_with_settings(OutboxSettings::default()).unwrap();
+        let missing = root.join("missing.mp4");
+        let p_missing = serde_json::json!({
+            "kind": "video", "text": "房间录像", "video_path": missing.to_string_lossy(),
+            "snapshot_path": null, "severity": "event", "ts_ms": 1
+        }).to_string();
+        let id_missing = ob.enqueue("wecom_bot", None, &p_missing, rw_core::now_ms()).unwrap().unwrap();
+
+        let mp4 = root.join("ok.mp4");
+        fs::write(&mp4, b"fake-mp4-bytes").unwrap();
+        fs::write(format!("{}.recording", mp4.display()), b"recording").unwrap();
+        let p_rec = serde_json::json!({
+            "kind": "video", "text": "房间录像", "video_path": mp4.to_string_lossy(),
+            "snapshot_path": null, "severity": "event", "ts_ms": 2
+        }).to_string();
+        let id_rec = ob.enqueue("wecom_bot", None, &p_rec, rw_core::now_ms()).unwrap().unwrap();
+
+        let mock = Arc::new(OutboxMockTransport {
+            json_calls: AtomicUsize::new(0), multipart_calls: AtomicUsize::new(0), form_calls: AtomicUsize::new(0),
+        });
+        let mut notify = NotifyConfig::default();
+        notify.wecom_bot.webhook = "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=abc123".into();
+        notify.wecom_bot.send_video = true;
+        let logger = Logger::new(root.join("agent.log"), 1024 * 1024);
+
+        process_due_once(&ob, &notify, mock.clone(), &logger).unwrap();
+        assert_eq!(mock.total(), 0, "缺失或仍在录制中的视频通知绝不发送，也不降级纯文字");
+        assert_ne!(ob.get(id_missing).unwrap().unwrap().status, OutboxStatus::Pending);
+        assert_ne!(ob.get(id_rec).unwrap().unwrap().status, OutboxStatus::Pending);
+
+        fs::remove_file(format!("{}.recording", mp4.display())).unwrap();
+        let id_ok = ob.enqueue("wecom_bot", None, &p_rec, rw_core::now_ms()).unwrap().unwrap();
+        process_due_once(&ob, &notify, mock.clone(), &logger).unwrap();
+        assert_eq!(mock.multipart_calls.load(Ordering::SeqCst), 1, "有效视频上传发送一次");
+        assert_eq!(ob.get(id_ok).unwrap().unwrap().status, OutboxStatus::Delivered);
+        let _ = fs::remove_dir_all(&root);
     }
 }

@@ -2709,7 +2709,7 @@ dependencies = [
 
 [[package]]
 name = "rw-app"
-version = "0.2.7"
+version = "0.2.8"
 dependencies = [
  "rusqlite",
  "rw-core",
@@ -2743,6 +2743,7 @@ dependencies = [
  "serde_json",
  "serde_yaml",
  "ureq",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

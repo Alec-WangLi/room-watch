@@ -73,41 +73,51 @@
           <circle cx="768" cy="228" r="14" fill="#FFFFFF" opacity="0.35"/>
         </svg>
       </div>
-      <div><b>room-watch</b><span>房间进入抓拍</span></div>
+      <div class="brand-text"><b>room-watch</b><span>房间进入抓拍</span></div>
+      <button class="sidebar-toggle" id="sidebar-toggle" type="button" data-action="toggle-sidebar" aria-expanded="true" title="收起侧边栏" aria-label="收起侧边栏">
+        <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 18l-6-6 6-6"/></svg>
+      </button>
     </div>
 
     <div class="nav-label">监控</div>
-    <button class="nav-item active" data-view="overview">
+    <button class="nav-item active" data-view="overview" title="概览" aria-label="概览">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="M3 10h18"/><circle cx="7.5" cy="7" r=".8" fill="currentColor"/></svg>
       <span>概览</span>
     </button>
-    <button class="nav-item" data-view="people">
+    <button class="nav-item" data-view="people" title="人物" aria-label="人物">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="9" cy="8" r="3.2"/><path d="M3.5 19.5c.6-3.2 2.8-5 5.5-5s4.9 1.8 5.5 5"/><path d="M16 5.2a3 3 0 0 1 0 5.6"/><path d="M17.5 14.8c1.7.7 2.8 2.4 3 4.7"/></svg>
       <span>人物</span>
       <span class="count" id="nav-people-count" hidden>0</span>
     </button>
-    <button class="nav-item" data-view="album">
+    <button class="nav-item" data-view="album" title="相册" aria-label="相册">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="5" width="18" height="14" rx="3"/><circle cx="8.5" cy="10" r="1.4"/><path d="M21 15.5l-4.5-4.2L7 19"/></svg>
       <span>相册</span>
     </button>
-    <button class="nav-item" data-view="events">
+    <button class="nav-item" data-view="events" title="事件" aria-label="事件">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6h16M4 12h16M4 18h10"/></svg>
       <span>事件</span>
     </button>
 
     <div class="nav-label gap-top">系统</div>
-    <button class="nav-item" data-view="settings">
+    <button class="nav-item" data-view="settings" title="设置" aria-label="设置">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .34 1.87l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.7 1.7 0 0 0-1.87-.34 1.7 1.7 0 0 0-1.03 1.56V21a2 2 0 1 1-4 0v-.09a1.7 1.7 0 0 0-1.11-1.56 1.7 1.7 0 0 0-1.87.34l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.7 1.7 0 0 0 .34-1.87 1.7 1.7 0 0 0-1.56-1.03H3a2 2 0 1 1 0-4h.09a1.7 1.7 0 0 0 1.56-1.11 1.7 1.7 0 0 0-.34-1.87l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.7 1.7 0 0 0 1.87.34h.02A1.7 1.7 0 0 0 10 3.09V3a2 2 0 1 1 4 0v.09a1.7 1.7 0 0 0 1.03 1.56 1.7 1.7 0 0 0 1.87-.34l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.7 1.7 0 0 0-.34 1.87v.02c.14.62.7 1.06 1.34 1.09H21a2 2 0 1 1 0 4h-.09a1.7 1.7 0 0 0-1.51 1.03z"/></svg>
       <span>设置</span>
       <span class="nav-dot" id="nav-settings-dot" title="有可用更新" hidden></span>
     </button>
 
     <div class="sidebar-foot">
-      <div class="status-chip" id="sidebar-status" title="监控状态">
+      <div class="status-chip" id="sidebar-status" title="正在连接">
         <i class="dot offline" id="sidebar-dot"></i>
         <span id="sidebar-status-text"><b>正在连接</b></span>
       </div>
-      <div class="version" id="sidebar-version">room-watch</div>
+      <div class="version-row">
+        <button class="version" id="sidebar-version" type="button" data-action="sidebar-version-click" title="查看软件更新">room-watch</button>
+        <button class="update-badge" id="sidebar-update-badge" type="button" data-action="open-update-modal" title="查看软件更新" hidden></button>
+      </div>
+      <button class="sidebar-update-entry" id="sidebar-update-entry" type="button" data-action="open-update-modal" title="查看软件更新" aria-label="软件更新">
+        <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12"/><path d="M7 10l5 5 5-5"/><path d="M5 21h14"/></svg>
+        <i class="update-mini-dot" id="sidebar-update-mini-dot" hidden></i>
+      </button>
     </div>
   </aside>
 
@@ -197,6 +207,25 @@
   </div>
 </div>
 
+<!-- Update modal (B1) -->
+<div class="modal-backdrop" id="update-modal" hidden>
+  <div class="modal-card narrow" role="dialog" aria-modal="true" aria-labelledby="update-modal-title">
+    <div class="modal-head">
+      <div>
+        <b id="update-modal-title">软件更新</b>
+        <span id="update-modal-sub">当前版本</span>
+      </div>
+      <button class="icon-btn" id="update-modal-close" type="button" data-action="close-update-modal" aria-label="关闭">关闭</button>
+    </div>
+    <div class="modal-body">
+      <div class="set-row update-row modal-update-row" id="update-block-modal"></div>
+    </div>
+    <div class="modal-foot">
+      <button class="btn" type="button" data-action="close-update-modal">关闭</button>
+    </div>
+  </div>
+</div>
+
 <!-- Onboarding wizard (F2a) -->
 <div class="wizard-backdrop" id="wizard" hidden>
   <div class="wizard-card" role="dialog" aria-modal="true" aria-labelledby="wizard-title">
@@ -206,6 +235,81 @@
     </div>
     <div class="wizard-body" id="wizard-body"></div>
     <div class="wizard-foot" id="wizard-foot"></div>
+  </div>
+</div>
+
+<!-- Person detail drawer (B2b, body 直属，z-index 40) -->
+<div class="person-drawer-layer" id="person-drawer" hidden>
+  <div class="person-drawer-backdrop" id="person-drawer-backdrop"></div>
+  <aside class="person-drawer-panel" role="dialog" aria-modal="true" aria-labelledby="person-drawer-title">
+    <div class="pd-topbar">
+      <b id="person-drawer-title">人物详情</b>
+      <button class="icon-btn" type="button" id="person-drawer-close" data-action="close-person-drawer" aria-label="关闭人物详情">关闭</button>
+    </div>
+    <div class="pd-body" id="pd-body">
+      <section class="pd-header-info" id="pd-header-info">
+        <div class="pd-head-main">
+          <div class="avatar pd-avatar" id="pd-avatar"></div>
+          <div class="pd-head-text">
+            <div class="pd-title-row"><b id="pd-display-name">人物详情</b><span class="chip gray" id="pd-kind-chip">人物</span></div>
+            <div class="pd-name-edit">
+              <input id="pd-name-input" type="text" maxlength="32" autocomplete="off" placeholder="输入人物称呼">
+              <button class="btn small" type="button" id="pd-name-save" data-action="pd-save-name">保存名称</button>
+            </div>
+            <p class="muted" id="pd-stats-text"></p>
+            <p class="muted" id="pd-time-text"></p>
+            <p class="muted" id="pd-template-text">模板库存储特征向量；下方为该人物积累的样本照片</p>
+          </div>
+        </div>
+      </section>
+
+      <section class="pd-section" id="pd-samples-section">
+        <div class="pd-section-head"><h3>头像与样本照片</h3><span class="muted" id="pd-sample-count"></span></div>
+        <label class="pd-check-row"><input type="checkbox" id="pd-avatar-lock"><span>锁定当前头像（自动抓拍不覆盖）</span></label>
+        <p class="muted pd-hint" id="pd-sample-hint"></p>
+        <div class="pd-sample-grid" id="pd-sample-grid"><div class="loading-block">正在加载…</div></div>
+      </section>
+
+      <section class="pd-section" id="pd-voice-section">
+        <div class="pd-section-head"><h3>专属语音文案</h3></div>
+        <p class="muted pd-hint">可用变量：{name}（名字）{kind}（身份）{hits}（次数）；留空则使用上级默认文案</p>
+        <textarea id="pd-voice-text" class="pd-voice-text" rows="3" maxlength="200" placeholder="默认文案"></textarea>
+        <p class="pd-voice-status" id="pd-voice-status"></p>
+        <label class="form-row"><span>冷却秒数（0–3600，留空沿用默认，0 表示不冷却）</span><input id="pd-voice-cooldown" type="number" min="0" max="3600" step="1" placeholder="默认"></label>
+        <label class="pd-check-row"><input type="checkbox" id="pd-voice-enabled"><span>对此人启用语音播报（取消勾选则此人触发时不语音播报，通知仍照常）</span></label>
+        <div class="btn-row pd-btn-row">
+          <button class="btn primary" type="button" id="pd-voice-save" data-action="pd-voice-save">保存专属文案</button>
+          <button class="btn" type="button" id="pd-voice-reset" data-action="pd-voice-reset">恢复默认</button>
+          <button class="btn" type="button" id="pd-voice-preview" data-action="pd-voice-preview">试听</button>
+        </div>
+      </section>
+
+      <section class="pd-section" id="pd-merge-section">
+        <div class="pd-section-head"><h3>合并人物</h3></div>
+        <select id="pd-merge-target" aria-label="选择合并目标人物"></select>
+        <p class="muted pd-hint" id="pd-merge-hint">将当前人物的照片特征与识别模板合并进所选目标，源人物卡片将被移除。</p>
+        <div class="btn-row pd-btn-row"><button class="btn" type="button" id="pd-merge-submit" data-action="pd-merge-submit">合并到所选人物…</button></div>
+      </section>
+
+      <section class="pd-section" id="pd-more-section">
+        <div class="pd-section-head"><h3>更多操作</h3></div>
+        <div class="btn-row pd-btn-row" id="pd-more-actions"></div>
+      </section>
+    </div>
+  </aside>
+</div>
+
+<!-- Person photo large preview (B2b, z-index 45，低于 confirm 60) -->
+<div class="person-photo-preview" id="person-photo-preview" role="dialog" aria-modal="true" aria-label="样本大图预览" hidden>
+  <div class="ppv-card">
+    <div class="ppv-head"><b id="ppv-title">样本照片</b><button class="icon-btn" type="button" id="ppv-close" data-action="close-person-preview">关闭</button></div>
+    <div class="ppv-stage" id="ppv-stage"></div>
+    <div class="ppv-foot">
+      <button class="btn" type="button" id="ppv-prev" data-action="person-preview-prev">上一张</button>
+      <span class="muted" id="ppv-counter"></span>
+      <button class="btn" type="button" id="ppv-next" data-action="person-preview-next">下一张</button>
+      <button class="btn primary" type="button" id="ppv-event" data-action="person-preview-event" hidden>查看对应事件</button>
+    </div>
   </div>
 </div>
 

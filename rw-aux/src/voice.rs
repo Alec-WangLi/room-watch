@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender, TrySendError};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -45,6 +45,17 @@ fn yf(v: &serde_yaml::Value, key: &str, default: f64) -> f64 {
         .unwrap_or(default)
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+#[serde(default)]
+pub struct VoiceRule {
+    pub name: Option<String>,
+    pub kind: Option<String>,
+    pub cluster_id: Option<i64>,
+    pub text: String,
+    pub cooldown_seconds: Option<u64>,
+    pub enabled: Option<bool>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct VoiceConfig {
@@ -60,6 +71,7 @@ pub struct VoiceConfig {
     pub restore_system_volume: bool,
     pub preprocess: bool,
     pub cache_dir: String,
+    pub rules: Vec<VoiceRule>,
 }
 
 impl Default for VoiceConfig {
@@ -77,6 +89,7 @@ impl Default for VoiceConfig {
             restore_system_volume: true,
             preprocess: true,
             cache_dir: "var/cache/voice".to_string(),
+            rules: Vec::new(),
         }
     }
 }
@@ -126,6 +139,7 @@ impl VoiceConfig {
                 cfg.cache_dir = s.to_string();
             }
         }
+        cfg.rules = parse_voice_rules(v.get("rules"));
         cfg
     }
 
@@ -223,6 +237,208 @@ pub fn say_blocking(cfg: &VoiceConfig, text: &str) -> Result<(), String> {
     PowerShellSapi.speak(msg, cfg)
 }
 
+// ---------------------------------------------------------------- 按身份语音规则（纯函数）
+
+pub fn normalize_kind(kind: &str) -> String {
+    match kind.trim() {
+        "owner_enter" | "owner" => "owner".to_string(),
+        "known_enter" | "known" => "known".to_string(),
+        "stranger_enter" | "stranger" => "stranger".to_string(),
+        other => other.to_string(),
+    }
+}
+
+fn opt_str_field(m: &serde_yaml::Mapping, key: &str) -> Result<Option<String>, ()> {
+    match m.get(serde_yaml::Value::String(key.to_string())) {
+        None | Some(serde_yaml::Value::Null) => Ok(None),
+        Some(v) => v.as_str().map(|s| {
+            let t = s.trim();
+            if t.is_empty() { None } else { Some(t.to_string()) }
+        }).ok_or(()),
+    }
+}
+
+fn parse_voice_rule(v: &serde_yaml::Value) -> Option<VoiceRule> {
+    let m = v.as_mapping()?;
+    let name = opt_str_field(m, "name").ok()?;
+    let raw_kind = match m.get(serde_yaml::Value::String("kind".into())) {
+        None | Some(serde_yaml::Value::Null) => None,
+        Some(x) => Some(x.as_str()?.trim().to_string()),
+    };
+    let kind = match raw_kind.as_deref().filter(|s| !s.is_empty()) {
+        Some(s) => {
+            let n = normalize_kind(s);
+            if matches!(n.as_str(), "owner" | "known" | "stranger") { Some(n) } else { return None }
+        }
+        None => None,
+    };
+    let cluster_id = match m.get(serde_yaml::Value::String("cluster_id".into())) {
+        None | Some(serde_yaml::Value::Null) => None,
+        Some(x) => Some(x.as_i64()?),
+    };
+    let text = match m.get(serde_yaml::Value::String("text".into())) {
+        None | Some(serde_yaml::Value::Null) => String::new(),
+        Some(x) => x.as_str()?.to_string(),
+    };
+    let cooldown_seconds = match m.get(serde_yaml::Value::String("cooldown_seconds".into())) {
+        None | Some(serde_yaml::Value::Null) => None,
+        Some(x) => {
+            if let Some(u) = x.as_u64() {
+                Some(u.min(3600))
+            } else if let Some(f) = x.as_f64().filter(|f| f.is_finite() && *f >= 0.0) {
+                Some((f.round() as u64).min(3600))
+            } else {
+                return None;
+            }
+        }
+    };
+    let enabled = match m.get(serde_yaml::Value::String("enabled".into())) {
+        None | Some(serde_yaml::Value::Null) => None,
+        Some(x) => Some(x.as_bool()?),
+    };
+    Some(VoiceRule { name, kind, cluster_id, text, cooldown_seconds, enabled })
+}
+
+fn parse_voice_rules(v: Option<&serde_yaml::Value>) -> Vec<VoiceRule> {
+    v.and_then(|x| x.as_sequence())
+        .map(|seq| seq.iter().filter_map(parse_voice_rule).collect())
+        .unwrap_or_default()
+}
+
+pub struct VoiceIdentity<'a> {
+    pub kind: &'a str,
+    pub name: Option<&'a str>,
+    pub cluster_id: Option<i64>,
+    pub hits: u64,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct VoiceDecision {
+    pub enabled: bool,
+    pub text: String,
+    pub dedup_key: String,
+    pub cooldown_seconds: u64,
+}
+
+fn rule_nonempty_name(r: &VoiceRule) -> Option<&str> {
+    r.name.as_deref().map(str::trim).filter(|s| !s.is_empty())
+}
+
+fn rule_kind(r: &VoiceRule) -> Option<String> {
+    r.kind.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(normalize_kind)
+}
+
+/// 规则匹配优先级分数；不匹配返回 None。
+pub fn voice_rule_match_score(r: &VoiceRule, id: &VoiceIdentity) -> Option<i32> {
+    let rn = rule_nonempty_name(r);
+    let rk = rule_kind(r);
+    if rn.is_none() && rk.is_none() && r.cluster_id.is_none() {
+        return None;
+    }
+    let id_kind = normalize_kind(id.kind);
+    if let Some(rcid) = r.cluster_id {
+        if id.cluster_id != Some(rcid) {
+            return None;
+        }
+        if let Some(n) = rn {
+            if id.name.map(str::trim) != Some(n) {
+                return None;
+            }
+        }
+        if let Some(k) = rk.as_deref() {
+            if id_kind != k {
+                return None;
+            }
+        }
+        return Some(if rn.is_some() { 100 } else { 90 });
+    }
+    if let Some(n) = rn {
+        if id.name.map(str::trim) != Some(n) {
+            return None;
+        }
+        if let Some(k) = rk.as_deref() {
+            return if id_kind == k { Some(80) } else { None };
+        }
+        return Some(70);
+    }
+    if let Some(k) = rk.as_deref() {
+        return if id_kind == k { Some(40) } else { None };
+    }
+    None
+}
+
+fn render_voice_text(template: &str, id: &VoiceIdentity, norm_kind: &str) -> String {
+    let name_fallback = match norm_kind {
+        "owner" => "家人",
+        "known" => "朋友",
+        "stranger" => "陌生人",
+        _ => "朋友",
+    };
+    let name = id.name.map(str::trim).filter(|s| !s.is_empty()).unwrap_or(name_fallback);
+    let kind_label = match norm_kind {
+        "owner" => "本人",
+        "known" => "熟人",
+        "stranger" => "陌生人",
+        _ => "访客",
+    };
+    template
+        .replace("{name}", name)
+        .replace("{kind}", kind_label)
+        .replace("{hits}", &id.hits.to_string())
+}
+
+pub fn resolve_voice_decision(cfg: &VoiceConfig, id: &VoiceIdentity) -> VoiceDecision {
+    let norm_kind = normalize_kind(id.kind);
+    let mut matches: Vec<(i32, &VoiceRule)> = cfg.rules.iter().filter_map(|r| voice_rule_match_score(r, id).map(|s| (s, r))).collect();
+    // sort_by 稳定：同分保持数组靠前顺序
+    matches.sort_by(|a, b| b.0.cmp(&a.0));
+    let best = matches.first().map(|m| m.1);
+    let cooldown_seconds = best
+        .and_then(|r| r.cooldown_seconds)
+        .unwrap_or_else(|| cfg.cooldown_seconds.max(0.0).round() as u64);
+
+    let enabled = if !cfg.enabled {
+        false
+    } else if let Some((top, _)) = matches.first() {
+        !matches.iter().take_while(|m| m.0 == *top).any(|m| m.1.enabled == Some(false))
+    } else {
+        true
+    };
+
+    let dedup_key = match best {
+        Some(r) if rule_nonempty_name(r).is_some() => {
+            format!("name:{}:{}", norm_kind, rule_nonempty_name(r).unwrap_or_default())
+        }
+        Some(r) if r.cluster_id.is_some() => format!("cluster:{}", r.cluster_id.unwrap_or_default()),
+        _ => format!("kind:{norm_kind}"),
+    };
+
+    let raw_text = matches
+        .iter()
+        .map(|m| m.1)
+        .filter(|r| r.enabled != Some(false))
+        .map(|r| r.text.as_str())
+        .find(|t| !t.trim().is_empty())
+        .unwrap_or(cfg.text.as_str());
+    let mut text = render_voice_text(raw_text, id, &norm_kind).trim().to_string();
+    if text.is_empty() {
+        text = render_voice_text(&cfg.text, id, &norm_kind).trim().to_string();
+    }
+    if text.is_empty() {
+        text = DEFAULT_TEXT.to_string();
+    }
+    VoiceDecision { enabled, text, dedup_key, cooldown_seconds }
+}
+
+/// 试听专用：强制覆盖 `enabled` 而保留音量/语速/音色等参数（纯函数，不合成）。
+pub fn forced_say_config(cfg: &VoiceConfig, force: bool) -> VoiceConfig {
+    let mut out = cfg.clone();
+    if force {
+        out.enabled = true;
+    }
+    out
+}
+
 // ---------------------------------------------------------------- 队列 worker
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -231,7 +447,7 @@ pub enum SpeakOutcome {
     Queued,
     /// voice.enabled=false
     Disabled,
-    /// 同文案在冷却窗口内
+    /// 同 dedup_key 在冷却窗口内
     Cooldown,
     /// 队列已满（正在播 + 4 条等待）
     QueueFull,
@@ -250,13 +466,23 @@ struct Shared {
     spoken: AtomicU64,
 }
 
-/// 归调用方持有的语音播报器：`clone` 便宜，但 `speak` 用 `&self`；worker 在构造时启动。
+pub fn is_in_cooldown(last_said: &HashMap<String, i64>, now_ms: i64, key: &str, cooldown_ms: i64) -> bool {
+    if cooldown_ms <= 0 {
+        return false;
+    }
+    match last_said.get(key) {
+        Some(ts) => now_ms.saturating_sub(*ts) < cooldown_ms,
+        None => false,
+    }
+}
+
+/// 归调用方持有的语音播报器：worker 在构造时启动并常驻，配置通过 RwLock 热更新。
 pub struct Voice {
-    cfg: VoiceConfig,
+    cfg: Arc<RwLock<VoiceConfig>>,
     tx: Mutex<Option<SyncSender<Cmd>>>,
     worker: Mutex<Option<JoinHandle<()>>>,
     shared: Arc<Shared>,
-    /// 同文案最近一次入队时间（ms）
+    /// dedup_key 最近一次入队时间（ms）
     last_said: Mutex<HashMap<String, i64>>,
 }
 
@@ -267,21 +493,13 @@ impl Voice {
 
     pub fn with_synthesizer<S: Synthesizer>(cfg: VoiceConfig, mut synth: S) -> Self {
         let shared = Arc::new(Shared::default());
-        if !cfg.enabled {
-            return Self {
-                cfg,
-                tx: Mutex::new(None),
-                worker: Mutex::new(None),
-                shared,
-                last_said: Mutex::new(HashMap::new()),
-            };
-        }
-        let worker_cfg = cfg.clone();
+        let cfg_arc = Arc::new(RwLock::new(cfg));
         let shared_w = shared.clone();
+        let cfg_w = cfg_arc.clone();
         let (tx, rx) = sync_channel::<Cmd>(QUEUE_CAPACITY);
-        let handle = thread::spawn(move || worker_loop(rx, &mut synth, &worker_cfg, &shared_w));
+        let handle = thread::spawn(move || worker_loop(rx, &mut synth, &cfg_w, &shared_w));
         Self {
-            cfg,
+            cfg: cfg_arc,
             tx: Mutex::new(Some(tx)),
             worker: Mutex::new(Some(handle)),
             shared,
@@ -289,64 +507,71 @@ impl Voice {
         }
     }
 
-    pub fn config(&self) -> &VoiceConfig {
-        &self.cfg
+    pub fn config_snapshot(&self) -> VoiceConfig {
+        self.cfg.read().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
-    /// 非阻塞播报（使用当前时间做冷却判定）。
+    /// 热替换配置：不重启 worker、不清 last_said 与队列。
+    pub fn update_config(&self, new_cfg: VoiceConfig) {
+        *self.cfg.write().unwrap_or_else(|e| e.into_inner()) = new_cfg;
+    }
+
     pub fn speak(&self, text: &str) -> SpeakOutcome {
-        self.speak_at(text, now_ms())
+        self.speak_with_at(text, text, None, now_ms())
     }
 
-    /// 同 [`Voice::speak`]，显式传入毫秒时间戳（单测可注入）。
     pub fn speak_at(&self, text: &str, now_ms: i64) -> SpeakOutcome {
-        if !self.cfg.enabled {
+        self.speak_with_at(text, text, None, now_ms)
+    }
+
+    pub fn speak_with(&self, text: &str, dedup_key: &str, cooldown_seconds: Option<u64>) -> SpeakOutcome {
+        self.speak_with_at(text, dedup_key, cooldown_seconds, now_ms())
+    }
+
+    pub fn speak_with_at(&self, text: &str, dedup_key: &str, cooldown_seconds: Option<u64>, now_ms: i64) -> SpeakOutcome {
+        let cfg = self.config_snapshot();
+        if !cfg.enabled {
             return SpeakOutcome::Disabled;
         }
-        let msg = if text.trim().is_empty() { self.cfg.text.as_str() } else { text };
+        let msg = if text.trim().is_empty() { cfg.text.as_str() } else { text };
         if msg.trim().is_empty() {
             return SpeakOutcome::Empty;
         }
-        let cooldown_ms = (self.cfg.cooldown_seconds * 1000.0).max(0.0) as i64;
-        {
-            let mut last = self.last_said.lock().unwrap();
-            if cooldown_ms > 0 {
-                if let Some(ts) = last.get(msg) {
-                    if now_ms.saturating_sub(*ts) < cooldown_ms {
-                        return SpeakOutcome::Cooldown;
-                    }
-                }
+        let cd_secs = cooldown_seconds.map(|v| v as f64).unwrap_or(cfg.cooldown_seconds);
+        let cooldown_ms = (cd_secs * 1000.0).max(0.0) as i64;
+        let key = if dedup_key.is_empty() { msg } else { dedup_key };
+        let mut last = self.last_said.lock().unwrap_or_else(|e| e.into_inner());
+        if is_in_cooldown(&last, now_ms, key, cooldown_ms) {
+            return SpeakOutcome::Cooldown;
+        }
+        let tx = match self.tx.lock().unwrap_or_else(|e| e.into_inner()).as_ref().cloned() {
+            Some(t) => t,
+            None => return SpeakOutcome::Disabled,
+        };
+        match tx.try_send(Cmd::Say(msg.to_string())) {
+            Ok(()) => {
+                last.insert(key.to_string(), now_ms);
+                SpeakOutcome::Queued
             }
-            let tx = match self.tx.lock().unwrap().as_ref().cloned() {
-                Some(t) => t,
-                None => return SpeakOutcome::Disabled,
-            };
-            match tx.try_send(Cmd::Say(msg.to_string())) {
-                Ok(()) => {
-                    last.insert(msg.to_string(), now_ms);
-                    SpeakOutcome::Queued
-                }
-                Err(TrySendError::Full(_)) => SpeakOutcome::QueueFull,
-                Err(TrySendError::Disconnected(_)) => SpeakOutcome::Disabled,
-            }
+            Err(TrySendError::Full(_)) => SpeakOutcome::QueueFull,
+            Err(TrySendError::Disconnected(_)) => SpeakOutcome::Disabled,
         }
     }
 
     /// 等待 worker 收尾（最多 `timeout`）。返回 true 表示已确认退出。
     pub fn shutdown(&self, timeout: Duration) -> bool {
-        let tx = match self.tx.lock().unwrap().take() {
+        let tx = match self.tx.lock().unwrap_or_else(|e| e.into_inner()).take() {
             Some(t) => t,
             None => return true,
         };
         let (ack_tx, ack_rx) = sync_channel::<()>(1);
-        // 队列可能已满（最多 4 条待播）：用独立线程阻塞送 Stop，保证先播完已入队的再退出。
         let sender = thread::spawn(move || {
             let _ = tx.send(Cmd::Stop(ack_tx));
         });
         match ack_rx.recv_timeout(timeout) {
             Ok(()) => {
                 let _ = sender.join();
-                if let Some(h) = self.worker.lock().unwrap().take() {
+                if let Some(h) = self.worker.lock().unwrap_or_else(|e| e.into_inner()).take() {
                     let _ = h.join();
                 }
                 true
@@ -356,11 +581,16 @@ impl Voice {
     }
 
     pub fn last_error(&self) -> Option<String> {
-        self.shared.last_error.lock().unwrap().clone()
+        self.shared.last_error.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     pub fn spoken_count(&self) -> u64 {
         self.shared.spoken.load(Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn worker_thread_id_for_test(&self) -> std::thread::ThreadId {
+        self.worker.lock().unwrap().as_ref().expect("worker spawned").thread().id()
     }
 }
 
@@ -370,17 +600,20 @@ impl Drop for Voice {
     }
 }
 
-fn worker_loop(rx: Receiver<Cmd>, synth: &mut dyn Synthesizer, cfg: &VoiceConfig, shared: &Arc<Shared>) {
+fn worker_loop(rx: Receiver<Cmd>, synth: &mut dyn Synthesizer, cfg: &Arc<RwLock<VoiceConfig>>, shared: &Arc<Shared>) {
     while let Ok(cmd) = rx.recv() {
         match cmd {
-            Cmd::Say(text) => match synth.speak(&text, cfg) {
-                Ok(()) => {
-                    shared.spoken.fetch_add(1, Ordering::Relaxed);
-                    *shared.last_error.lock().unwrap() = None;
-                }
-                Err(e) => {
-                    *shared.last_error.lock().unwrap() = Some(e.clone());
-                    eprintln!("rw-aux voice: 播报失败: {e}");
+            Cmd::Say(text) => {
+                let snap = cfg.read().unwrap_or_else(|e| e.into_inner()).clone();
+                match synth.speak(&text, &snap) {
+                    Ok(()) => {
+                        shared.spoken.fetch_add(1, Ordering::Relaxed);
+                        *shared.last_error.lock().unwrap() = None;
+                    }
+                    Err(e) => {
+                        *shared.last_error.lock().unwrap() = Some(e.clone());
+                        eprintln!("rw-aux voice: 播报失败: {e}");
+                    }
                 }
             },
             Cmd::Stop(ack) => {
@@ -594,5 +827,157 @@ mod tests {
         assert!(should_speak_alert(&c, "stranger_enter", false));
         c.enabled = false;
         assert!(!should_speak_alert(&c, "owner_enter", true));
+    }
+
+    fn rules_cfg(yaml: &str) -> VoiceConfig {
+        let mut app = AppConfig::default();
+        app.voice = Some(serde_yaml::from_str(yaml).unwrap());
+        VoiceConfig::from_app_config(&app)
+    }
+
+    #[test]
+    fn rules_parse_tolerantly_and_keep_global_fields() {
+        let c = rules_cfg(
+            "enabled: true\ntext: 全局文案\nvolume: 0.42\nrules:\n  - name: 阿强\n    kind: known\n    text: 强哥来了\n    cooldown_seconds: 9999\n  - 42\n  - kind: 123\n    text: bad\n  - kind: alien\n    text: badkind\n  - name: 坏文案\n    text: [1,2]\n  - name: 夹紧\n    kind: stranger\n    text: 夹紧\n    cooldown_seconds: 99999\n",
+        );
+        assert!(c.enabled);
+        assert_eq!(c.text, "全局文案");
+        assert!((c.volume - 0.42).abs() < 1e-6);
+        assert_eq!(c.rules.len(), 2, "坏条目被跳过，合法条目保留");
+        assert_eq!(c.rules[0].cooldown_seconds, Some(3600), "超上限冷却夹紧到 3600");
+        assert_eq!(c.rules[1].cooldown_seconds, Some(3600));
+    }
+
+    #[test]
+    fn voice_selector_priority_and_empty_selector() {
+        let c = rules_cfg(
+            "text: 全局\ncooldown_seconds: 60\nrules:\n  - kind: known\n    text: 类别 {name}\n  - name: 阿强\n    text: 仅名\n  - name: 阿强\n    kind: known\n    text: 名加类\n  - text: 空选择器不应命中\n",
+        );
+        let id = VoiceIdentity { kind: "known_enter", name: Some("阿强"), cluster_id: None, hits: 3 };
+        let d = resolve_voice_decision(&c, &id);
+        assert_eq!(d.text, "名加类", "name+kind(80) 优先于 name(70) 与 kind(40)");
+        assert_eq!(d.dedup_key, "name:known:阿强");
+
+        let c2 = rules_cfg(
+            "text: 全局\nrules:\n  - kind: known\n    text: 类别\n  - name: 阿强\n    text: 仅名\n",
+        );
+        assert_eq!(resolve_voice_decision(&c2, &id).text, "仅名", "仅 name(70) 优先于仅 kind(40)");
+
+        let c3 = rules_cfg(
+            "text: 全局\nrules:\n  - name: 阿强\n    kind: known\n    text: 名加类\n  - cluster_id: 12\n    text: 仅簇\n  - cluster_id: 12\n    name: 阿强\n    text: 簇加名\n",
+        );
+        let idc = VoiceIdentity { kind: "known", name: Some("阿强"), cluster_id: Some(12), hits: 1 };
+        assert_eq!(resolve_voice_decision(&c3, &idc).text, "簇加名", "cluster+name(100) 最高");
+        let c4 = rules_cfg(
+            "text: 全局\nrules:\n  - name: 阿强\n    kind: known\n    text: 名加类\n  - cluster_id: 12\n    text: 仅簇\n",
+        );
+        assert_eq!(resolve_voice_decision(&c4, &idc).text, "仅簇", "仅 cluster(90) 高于 name+kind(80)");
+        assert_eq!(resolve_voice_decision(&c4, &idc).dedup_key, "cluster:12");
+
+        let cnomatch = resolve_voice_decision(&c, &VoiceIdentity { kind: "stranger", name: None, cluster_id: None, hits: 1 });
+        assert_eq!(cnomatch.text, "全局");
+        assert_eq!(cnomatch.dedup_key, "kind:stranger");
+    }
+
+    #[test]
+    fn voice_mute_and_empty_text_fallback_with_cooldown() {
+        let c = rules_cfg(
+            "text: 默认 {name}\ncooldown_seconds: 45\nrules:\n  - kind: known\n    text: 熟人 {name}\n  - name: 阿强\n    kind: known\n    text: ''\n    cooldown_seconds: 120\n",
+        );
+        let d = resolve_voice_decision(&c, &VoiceIdentity { kind: "known", name: Some("阿强"), cluster_id: None, hits: 2 });
+        assert!(d.enabled);
+        assert_eq!(d.text, "熟人 阿强", "空文案沿匹配列表回退到类别文案");
+        assert_eq!(d.cooldown_seconds, 120, "保留最佳匹配规则的冷却覆盖");
+
+        let mute = rules_cfg(
+            "text: 全局\nrules:\n  - name: 阿强\n    kind: known\n    text: 强\n  - kind: known\n    text: 类别静音\n    enabled: false\n",
+        );
+        // 类别层(40) enabled:false 不属于最高优先级层(80)，不应静音
+        assert!(resolve_voice_decision(&mute, &VoiceIdentity { kind: "known", name: Some("阿强"), cluster_id: None, hits: 1 }).enabled);
+        // 最高层(80) enabled:false 静音
+        let mute2 = rules_cfg(
+            "text: 全局\nrules:\n  - kind: known\n    text: 类别\n  - name: 阿强\n    kind: known\n    enabled: false\n",
+        );
+        let dm = resolve_voice_decision(&mute2, &VoiceIdentity { kind: "known", name: Some("阿强"), cluster_id: None, hits: 1 });
+        assert!(!dm.enabled, "最高匹配层静音规则生效");
+
+        let off = VoiceConfig { enabled: false, ..rules_cfg("rules:\n  - kind: known\n    text: x\n") };
+        assert!(!resolve_voice_decision(&off, &VoiceIdentity { kind: "known", name: None, cluster_id: None, hits: 1 }).enabled);
+    }
+
+    #[test]
+    fn voice_render_fallback_words_and_dedup_identity() {
+        let c = rules_cfg("text: '{name}来了，身份{kind}，第{hits}次'\nrules: []\n");
+        assert_eq!(resolve_voice_decision(&c, &VoiceIdentity { kind: "owner_enter", name: None, cluster_id: None, hits: 4 }).text, "家人来了，身份本人，第4次");
+        assert_eq!(resolve_voice_decision(&c, &VoiceIdentity { kind: "known", name: None, cluster_id: None, hits: 2 }).text, "朋友来了，身份熟人，第2次");
+        assert_eq!(resolve_voice_decision(&c, &VoiceIdentity { kind: "stranger", name: None, cluster_id: None, hits: 1 }).text, "陌生人来了，身份陌生人，第1次");
+        assert_eq!(resolve_voice_decision(&c, &VoiceIdentity { kind: "visitor", name: None, cluster_id: None, hits: 5 }).text, "朋友来了，身份访客，第5次");
+
+        let same = rules_cfg("text: 一样的话\nrules:\n  - name: 甲\n    kind: known\n    text: 一样的话\n  - name: 乙\n    kind: known\n    text: 一样的话\n");
+        let a = resolve_voice_decision(&same, &VoiceIdentity { kind: "known", name: Some("甲"), cluster_id: None, hits: 1 });
+        let b = resolve_voice_decision(&same, &VoiceIdentity { kind: "known", name: Some("乙"), cluster_id: None, hits: 1 });
+        assert_ne!(a.dedup_key, b.dedup_key, "同文案不同身份 dedup_key 不同");
+
+        let mut all_blank = c.clone();
+        all_blank.text = "   ".into();
+        assert_eq!(resolve_voice_decision(&all_blank, &VoiceIdentity { kind: "stranger", name: None, cluster_id: None, hits: 1 }).text, DEFAULT_TEXT);
+    }
+
+    #[test]
+    fn cooldown_pure_and_speak_with_dedup_override() {
+        let mut map = HashMap::new();
+        assert!(!is_in_cooldown(&map, 0, "k1", 10_000));
+        map.insert("k1".to_string(), 0);
+        assert!(is_in_cooldown(&map, 5_000, "k1", 10_000));
+        assert!(!is_in_cooldown(&map, 5_000, "k2", 10_000));
+        assert!(!is_in_cooldown(&map, 10_000, "k1", 10_000));
+        assert!(!is_in_cooldown(&map, 5_000, "k1", 0), "冷却 0 不抑制");
+
+        let out = Arc::new(StdMutex::new(Vec::new()));
+        let v = Voice::with_synthesizer(cfg_on(60.0), RecSynth { out: out.clone() });
+        assert_eq!(v.speak_with_at("同文案", "k1", Some(2), 0), SpeakOutcome::Queued);
+        assert_eq!(v.speak_with_at("同文案", "k2", Some(2), 100), SpeakOutcome::Queued, "不同 key 同文案不互相抑制");
+        assert_eq!(v.speak_with_at("同文案", "k1", Some(2), 1_000), SpeakOutcome::Cooldown, "覆盖冷却 2s 内抑制");
+        assert_eq!(v.speak_with_at("同文案", "k1", Some(2), 2_100), SpeakOutcome::Queued, "覆盖冷却 2s 后放行（而非全局 60s）");
+        assert!(v.shutdown(Duration::from_secs(3)));
+        assert_eq!(out.lock().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn update_config_hot_swaps_without_worker_restart_or_losing_cooldown() {
+        let out = Arc::new(StdMutex::new(Vec::new()));
+        let mut cfg = cfg_on(60.0);
+        cfg.enabled = false;
+        let v = Voice::with_synthesizer(cfg, RecSynth { out: out.clone() });
+        assert_eq!(v.speak("启动前静音"), SpeakOutcome::Disabled);
+        let wid = v.worker_thread_id_for_test();
+
+        let mut next = cfg_on(60.0);
+        next.enabled = true;
+        next.text = "新默认".into();
+        v.update_config(next);
+        assert_eq!(v.worker_thread_id_for_test(), wid, "热更新不重启 worker 线程");
+        assert!(v.config_snapshot().enabled);
+        assert_eq!(v.speak_with_at("第一条", "p:1", None, 10_000), SpeakOutcome::Queued);
+        assert_eq!(v.speak_with_at("换文案", "p:1", None, 11_000), SpeakOutcome::Cooldown, "热更新不清 last_said");
+
+        let mut next2 = v.config_snapshot();
+        next2.text = "再次更新".into();
+        v.update_config(next2);
+        assert_eq!(v.config_snapshot().text, "再次更新");
+        assert_eq!(v.speak_with_at("冷却过后", "p:1", Some(1), 20_000), SpeakOutcome::Queued);
+        assert!(v.shutdown(Duration::from_secs(3)));
+        assert_eq!(out.lock().unwrap().as_slice(), ["第一条".to_string(), "冷却过后".to_string()]);
+    }
+
+    #[test]
+    fn force_say_config_overrides_only_enabled() {
+        let mut c = VoiceConfig::default();
+        c.enabled = false;
+        c.volume = 0.3;
+        let f = forced_say_config(&c, true);
+        assert!(f.enabled);
+        assert!((f.volume - 0.3).abs() < 1e-9);
+        assert!(!forced_say_config(&c, false).enabled);
     }
 }

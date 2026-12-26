@@ -257,10 +257,13 @@ pub struct StorageConfig {
     pub status: String,
     pub max_total_gb: f64,
     pub min_free_gb: f64,
+    #[serde(default = "default_auto_clean")]
+    pub auto_clean: bool,
     pub check_minutes: u64,
     pub protect_seconds: u64,
     pub warn_days: u64,
 }
+fn default_auto_clean() -> bool { true }
 impl Default for StorageConfig {
     fn default() -> Self {
         Self {
@@ -268,6 +271,7 @@ impl Default for StorageConfig {
             status: "var/state/status.json".into(),
             max_total_gb: 20.0,
             min_free_gb: 3.0,
+            auto_clean: true,
             check_minutes: 10,
             protect_seconds: 300,
             warn_days: 7,
@@ -402,14 +406,64 @@ pub fn load_config_with_root(path: &Path, root_override: Option<&Path>) -> Resul
     Ok(cfg)
 }
 
-/// `config set k=v`：只写 `config.local.yaml`（最小增量），不动主配置。
-pub fn set_local_value(config_path: &Path, dotted_key: &str, raw_value: &str) -> Result<PathBuf, String> {
-    let local = config_path
+fn local_write_lock() -> &'static std::sync::Mutex<()> {
+    static LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+    LOCK.get_or_init(|| std::sync::Mutex::new(()))
+}
+
+fn next_local_tmp_seq() -> u64 {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+}
+
+/// 主配置路径对应的 `config.local.yaml` 路径。
+pub fn local_config_path_for(config_path: &Path) -> PathBuf {
+    config_path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."))
-        .join(LOCAL_NAME);
-    let mut doc = if local.is_file() { read_yaml_doc(&local)? } else { Value::Mapping(serde_yaml::Mapping::new()) };
+        .join(LOCAL_NAME)
+}
+
+/// 进程内串行读-改-写 `config.local.yaml`：闭包 Err 不落盘；闭包 Ok 后唯一临时文件 + 原子 rename 替换。
+pub fn update_local_config<T>(
+    config_path: &Path,
+    f: impl FnOnce(&mut Value) -> Result<T, String>,
+) -> Result<T, String> {
+    use std::io::Write;
+    let _guard = local_write_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let local = local_config_path_for(config_path);
+    let mut tree = if local.is_file() {
+        read_yaml_doc(&local)?
+    } else {
+        Value::Mapping(serde_yaml::Mapping::new())
+    };
+    let value = f(&mut tree)?;
+    let yaml = serde_yaml::to_string(&tree).map_err(|e| format!("serialize local config: {e}"))?;
+    let dir = local.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
+    let tmp = dir.join(format!(".config.local.yaml.{}.{}.tmp", std::process::id(), next_local_tmp_seq()));
+    let write_and_rename = || -> Result<(), String> {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+            .map_err(|e| format!("create tmp {}: {e}", tmp.display()))?;
+        file.write_all(yaml.as_bytes()).map_err(|e| format!("write tmp {}: {e}", tmp.display()))?;
+        file.flush().map_err(|e| format!("flush tmp {}: {e}", tmp.display()))?;
+        let _ = file.sync_all();
+        drop(file);
+        std::fs::rename(&tmp, &local).map_err(|e| format!("rename {} -> {}: {e}", tmp.display(), local.display()))?;
+        Ok(())
+    };
+    if let Err(e) = write_and_rename() {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(value)
+}
+
+fn set_local_value_leaf(doc: &mut Value, dotted_key: &str, raw_value: &str) -> Result<(), String> {
     let segs: Vec<&str> = dotted_key.split('.').filter(|s| !s.is_empty()).collect();
     if segs.is_empty() {
         return Err("config set: 键不能为空".into());
@@ -418,9 +472,14 @@ pub fn set_local_value(config_path: &Path, dotted_key: &str, raw_value: &str) ->
         .ok()
         .filter(|v| !v.is_mapping())
         .unwrap_or_else(|| Value::String(raw_value.to_string()));
-    set_leaf(&mut doc, &segs, leaf);
-    let out = serde_yaml::to_string(&doc).map_err(|e| format!("serialize local config: {e}"))?;
-    std::fs::write(&local, out).map_err(|e| format!("write {}: {e}", local.display()))?;
+    set_leaf(doc, &segs, leaf);
+    Ok(())
+}
+
+/// `config set k=v`：只写 `config.local.yaml`（最小增量），不动主配置。
+pub fn set_local_value(config_path: &Path, dotted_key: &str, raw_value: &str) -> Result<PathBuf, String> {
+    let local = local_config_path_for(config_path);
+    update_local_config(config_path, |tree| set_local_value_leaf(tree, dotted_key, raw_value))?;
     Ok(local)
 }
 
@@ -503,6 +562,16 @@ mod tests {
         assert!(cfg.outbox.database.ends_with("var/db/outbox.db"));
         assert_eq!(cfg.camera.as_ref().unwrap()["some_future_key"].as_i64(), Some(1));
         assert!(cfg.storage.max_total_gb == 20.0);
+        assert!(cfg.storage.auto_clean, "auto_clean 默认 true");
+    }
+
+    #[test]
+    fn storage_auto_clean_serde_default_true_and_explicit_false() {
+        assert!(StorageConfig::default().auto_clean);
+        let c: StorageConfig = serde_yaml::from_str("max_total_gb: 10\n").unwrap();
+        assert!(c.auto_clean);
+        let c2: StorageConfig = serde_yaml::from_str("auto_clean: false\n").unwrap();
+        assert!(!c2.auto_clean);
     }
 
     #[test]
@@ -525,5 +594,85 @@ mod tests {
         assert!(!cfg.notify.wecom_bot.send_video);
         // 本地文件只含被设置的键（最小增量）
         assert!(loc_doc.get("vision").is_none());
+    }
+
+    #[test]
+    fn concurrent_set_local_value_preserves_all_writers() {
+        let dir = temp_dir("concurrent_set");
+        let main = dir.join("config.yaml");
+        std::fs::write(&main, "gallery:\n  port: 9000\n").unwrap();
+        std::fs::write(
+            dir.join(LOCAL_NAME),
+            "voice:\n  volume: 0.6\n  rules:\n    - name: preset\n      text: preset-text\n",
+        )
+        .unwrap();
+        let mut handles = Vec::new();
+        for t in 0..8 {
+            let m = main.clone();
+            handles.push(std::thread::spawn(move || {
+                for i in 0..20 {
+                    let key = format!("stress.t{t}.k{i}");
+                    set_local_value(&m, &key, &format!("{t}_{i}")).unwrap();
+                }
+            }));
+        }
+        for h in handles { h.join().unwrap(); }
+        let local = dir.join(LOCAL_NAME);
+        let doc: Value = serde_yaml::from_str(&std::fs::read_to_string(&local).unwrap()).unwrap();
+        for t in 0..8 {
+            for i in 0..20 {
+                let key = format!("k{i}");
+                assert_eq!(
+                    doc["stress"][format!("t{t}")][&key].as_str(),
+                    Some(format!("{t}_{i}").as_str()),
+                    "lost stress.t{t}.k{i}"
+                );
+            }
+        }
+        assert!((doc["voice"]["volume"].as_f64().unwrap() - 0.6).abs() < 1e-9);
+        assert_eq!(doc["voice"]["rules"][0]["name"].as_str(), Some("preset"));
+        let leftovers: Vec<_> = std::fs::read_dir(&dir).unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "tmp leftovers: {leftovers:?}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn update_local_config_abort_keeps_bytes_and_overwrite_replaces_atomically() {
+        let dir = temp_dir("abort_overwrite");
+        let main = dir.join("config.yaml");
+        let local = dir.join(LOCAL_NAME);
+        std::fs::write(&local, "# original comment\nvoice:\n  volume: 0.6\n").unwrap();
+        let before = std::fs::read(&local).unwrap();
+        let err = update_local_config(&main, |tree| {
+            set_leaf(tree, &["voice", "volume"], Value::from(0.9));
+            Err::<(), _>("abort".to_string())
+        }).unwrap_err();
+        assert_eq!(err, "abort");
+        assert_eq!(std::fs::read(&local).unwrap(), before, "闭包 Err 不改磁盘字节");
+
+        update_local_config(&main, |tree| {
+            set_leaf(tree, &["voice", "volume"], Value::from(0.8));
+            set_leaf(tree, &["storage", "max_total_gb"], Value::from(12));
+            Ok(())
+        }).unwrap();
+        update_local_config(&main, |tree| {
+            set_leaf(tree, &["voice", "text"], Value::String("覆盖已存在文件".into()));
+            Ok(())
+        }).unwrap();
+        let doc: Value = serde_yaml::from_str(&std::fs::read_to_string(&local).unwrap()).unwrap();
+        assert_eq!(doc["storage"]["max_total_gb"].as_i64(), Some(12));
+        assert_eq!(doc["voice"]["text"].as_str(), Some("覆盖已存在文件"));
+
+        std::fs::write(&local, "broken: [\n").unwrap();
+        let bad_before = std::fs::read(&local).unwrap();
+        assert!(update_local_config(&main, |t| { set_leaf(t, &["a"], Value::from(1)); Ok(()) }).is_err());
+        assert_eq!(std::fs::read(&local).unwrap(), bad_before, "原文件损坏解析失败不覆盖");
+        let tmp_left: Vec<_> = std::fs::read_dir(&dir).unwrap().filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp")).collect();
+        assert!(tmp_left.is_empty());
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

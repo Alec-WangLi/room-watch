@@ -13,13 +13,15 @@ use tauri::{AppHandle, Emitter, Manager, State};
 use rw_app::updater::{self, UpdateInfo, UpdateProgress};
 use rw_app::{
     app_info_impl, autostart_status_impl, ensure_default_autostart, enroll_owner_impl,
-    get_settings_impl, is_under, list_cameras_impl, list_captures_impl, list_events_impl,
+    get_settings_impl, is_under, list_cameras_impl, list_captures_impl,
     list_people_impl, mark_person_impl, normalize_lexical, probe_camera_impl, run_status,
     save_settings_impl, set_autostart_impl, single_instance_mutex_name, start_monitor_impl,
     stop_monitor_impl, test_notify_impl, vision_summary_impl, AppInfo, AppState, AutostartResult,
     CameraListResult, CaptureDay, ControlResult, EnrollOwnerResult, EventRow, MarkPersonReq,
     MarkResult, MaskedSettings, NotifyTestResult, PeoplePayload, ProbeCameraResult,
-    SettingsPatch, StatusPayload, VisionSummary,
+    SettingsPatch, StatusPayload, VisionSummary, EventFilter, list_events_filtered_impl,
+    list_event_ids_impl, preview_delete_events_impl, delete_events_impl, get_storage_stats_impl,
+    run_auto_cleanup_now_impl, DeletePreviewDto, DeleteSummaryDto, StorageStatsDto, CleanupRunDto,
 };
 
 fn now_ms() -> u128 {
@@ -48,12 +50,55 @@ async fn get_status(state: State<'_, AppState>) -> Result<StatusPayload, String>
 }
 
 #[tauri::command]
-async fn list_events(state: State<'_, AppState>, limit: u32, offset: u32) -> Result<Vec<EventRow>, String> {
+async fn list_events(
+    state: State<'_, AppState>, limit: u32, offset: u32, filter: Option<EventFilter>,
+) -> Result<Vec<EventRow>, String> {
     let st = state.inner().clone();
-    match tauri::async_runtime::spawn_blocking(move || list_events_impl(&st, limit, offset)).await {
+    match tauri::async_runtime::spawn_blocking(move || list_events_filtered_impl(&st, limit, offset, filter)).await {
         Ok(r) => r,
         Err(e) => Err(format!("事件查询异常：{e}")),
     }
+}
+
+#[tauri::command]
+async fn list_event_ids(
+    state: State<'_, AppState>, filter: Option<EventFilter>, limit: Option<u32>,
+) -> Result<Vec<i64>, String> {
+    let st = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || list_event_ids_impl(&st, filter, limit))
+        .await.map_err(|e| format!("事件 ID 查询异常：{e}"))?
+}
+
+#[tauri::command]
+async fn preview_delete_events(
+    state: State<'_, AppState>, event_ids: Vec<i64>,
+) -> Result<DeletePreviewDto, String> {
+    let st = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || preview_delete_events_impl(&st, event_ids))
+        .await.map_err(|e| format!("删除预览异常：{e}"))?
+}
+
+#[tauri::command]
+async fn delete_events(
+    state: State<'_, AppState>, event_ids: Vec<i64>, delete_photos: bool, delete_videos: bool,
+) -> Result<DeleteSummaryDto, String> {
+    let st = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || delete_events_impl(&st, event_ids, delete_photos, delete_videos))
+        .await.map_err(|e| format!("删除事件异常：{e}"))?
+}
+
+#[tauri::command]
+async fn get_storage_stats(state: State<'_, AppState>) -> Result<StorageStatsDto, String> {
+    let st = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || get_storage_stats_impl(&st))
+        .await.map_err(|e| format!("存储统计异常：{e}"))?
+}
+
+#[tauri::command]
+async fn run_auto_cleanup_now(state: State<'_, AppState>) -> Result<CleanupRunDto, String> {
+    let st = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || run_auto_cleanup_now_impl(&st))
+        .await.map_err(|e| format!("立即清理异常：{e}"))?
 }
 
 #[tauri::command]
@@ -112,6 +157,100 @@ async fn mark_person(state: State<'_, AppState>, req: MarkPersonReq) -> Result<M
         Ok(r) => r,
         Err(e) => Err(format!("人物操作异常：{e}")),
     }
+}
+
+#[tauri::command]
+async fn get_person_detail(
+    state: State<'_, AppState>,
+    person_id: i64,
+    cluster_id: i64,
+) -> Result<rw_app::people::PersonDetailDto, String> {
+    let st = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || rw_app::people::get_person_detail_impl(&st, person_id, cluster_id))
+        .await
+        .map_err(|e| format!("人物详情查询异常：{e}"))?
+}
+
+#[tauri::command]
+async fn set_person_avatar(
+    state: State<'_, AppState>,
+    person_id: i64,
+    cluster_id: i64,
+    face_path: String,
+    lock: bool,
+) -> Result<rw_app::people::PersonDetailDto, String> {
+    let st = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || rw_app::people::set_person_avatar_impl(&st, person_id, cluster_id, &face_path, lock))
+        .await
+        .map_err(|e| format!("设置头像异常：{e}"))?
+}
+
+#[tauri::command]
+async fn rename_person(
+    state: State<'_, AppState>,
+    person_id: i64,
+    new_name: String,
+) -> Result<rw_app::people::RenamePersonResult, String> {
+    let st = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || rw_app::people::rename_person_impl(&st, person_id, &new_name))
+        .await
+        .map_err(|e| format!("重命名异常：{e}"))?
+}
+
+#[tauri::command]
+async fn merge_person(
+    state: State<'_, AppState>,
+    source_person_id: i64,
+    source_cluster_id: i64,
+    target_person_id: i64,
+    target_cluster_id: i64,
+) -> Result<rw_app::people::MergePersonResult, String> {
+    let st = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        rw_app::people::merge_person_impl(&st, source_person_id, source_cluster_id, target_person_id, target_cluster_id)
+    })
+    .await
+    .map_err(|e| format!("合并人物异常：{e}"))?
+}
+
+#[tauri::command]
+async fn get_person_voice_rule(
+    state: State<'_, AppState>,
+    name: Option<String>,
+    kind: String,
+    cluster_id: Option<i64>,
+) -> Result<rw_app::voice_rules::PersonVoiceRuleView, String> {
+    let st = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || rw_app::people::get_person_voice_rule_impl(&st, name, kind, cluster_id))
+        .await
+        .map_err(|e| format!("查询人物语音规则异常：{e}"))?
+}
+
+#[tauri::command]
+async fn save_person_voice_rule(
+    state: State<'_, AppState>,
+    name: Option<String>,
+    kind: String,
+    cluster_id: Option<i64>,
+    text: String,
+    cooldown_seconds: Option<u64>,
+    enabled: bool,
+    remove: bool,
+) -> Result<rw_app::voice_rules::PersonVoiceRuleView, String> {
+    let st = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        rw_app::people::save_person_voice_rule_impl(&st, name, kind, cluster_id, text, cooldown_seconds, enabled, remove)
+    })
+    .await
+    .map_err(|e| format!("保存人物语音规则异常：{e}"))?
+}
+
+#[tauri::command]
+async fn preview_voice(state: State<'_, AppState>, text: String) -> Result<String, String> {
+    let st = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || rw_app::people::preview_voice_with_tool(&st, &text))
+        .await
+        .map_err(|e| format!("试听异常：{e}"))?
 }
 
 #[tauri::command]
@@ -455,12 +594,24 @@ fn main() {
             ui_ready,
             get_status,
             list_events,
+            list_event_ids,
+            preview_delete_events,
+            delete_events,
+            get_storage_stats,
+            run_auto_cleanup_now,
             list_captures,
             get_vision_summary,
             app_info,
             open_video,
             list_people,
             mark_person,
+            get_person_detail,
+            set_person_avatar,
+            rename_person,
+            merge_person,
+            get_person_voice_rule,
+            save_person_voice_rule,
+            preview_voice,
             get_settings,
             save_settings,
             test_notify,

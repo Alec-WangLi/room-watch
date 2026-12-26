@@ -200,6 +200,8 @@ pub struct PipelineOutcome {
     pub video_path: Option<PathBuf>,
     pub event_id: i64,
     pub kind: String,
+    pub name: Option<String>,
+    pub cluster_id: Option<i64>,
     pub label: String,
     pub text: String,
     pub hits: u32,
@@ -635,6 +637,8 @@ impl Pipeline {
             video_path: video_opt,
             event_id,
             kind: out.event.kind.clone(),
+            name: name.clone(),
+            cluster_id: cluster.as_ref().map(|c| c.cluster_id),
             label: out.event.label.clone(),
             text: out.text.clone(),
             hits,
@@ -837,6 +841,8 @@ mod tests {
         assert_eq!(out.kind, "owner_enter");
         assert_eq!(out.label, "owner");
         assert_eq!(out.text, "本人进入房间");
+        assert_eq!(out.name, None, "Owner 不破坏原 resolve_identity 契约，靠 kind:owner 规则");
+        assert_eq!(out.cluster_id, None);
         assert!(!out.prompt);
         // 本人：不调用 recorder.start、无录像路径、无录像错误
         assert!(rec.starts.is_empty(), "本人不该启动录像: {:?}", rec.starts);
@@ -1115,6 +1121,8 @@ mod tests {
         assert_eq!(out.kind, "known_enter");
         assert_eq!(out.label, "known");
         assert_eq!(out.text, "张三进入房间");
+        assert_eq!(out.name.as_deref(), Some("张三"));
+        assert_eq!(out.cluster_id, None);
         let ev = rw_core::EventStore::new(p.outbox().db().clone()).get(out.event_id).unwrap().unwrap();
         assert_eq!(ev.name.as_deref(), Some("张三"));
         assert_eq!(count_pending(&p), 1);

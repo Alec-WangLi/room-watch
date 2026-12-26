@@ -21,3 +21,6 @@ serde_yaml = "0.9"
 rusqlite = { version = "0.32", features = ["bundled"] }
 # 纯离线单测走 mock Transport；真实 HTTP 仅在 CLI `--send` 时发生（Windows schannel，无需 OpenSSL）
 ureq = { version = "3.6", default-features = false, features = ["native-tls", "json"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_UI_Shell", "Win32_Storage_FileSystem", "Win32_System_IO"] }
