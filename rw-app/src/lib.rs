@@ -1,0 +1,3694 @@
+// room-watch desktop app core logic (P3c): people management, settings
+// read/write with masking, monitor control, notify test, autostart wrapper.
+// Tauri command wrappers live in src/main.rs; everything here is testable
+// without a webview.
+use std::collections::HashMap;
+use std::fs;
+use std::path::{Component, Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use rusqlite::{Connection, OpenFlags, OptionalExtension};
+use serde::{Deserialize, Serialize};
+use serde_yaml::Value;
+
+use rw_core::{load_config_with_root, AppConfig, DataPaths};
+use rw_vision::{ClusterConfig, Embedding, PersonKind, StrangerIndex, TemplateStore, EMBED_DIM};
+
+pub const MAX_REPS: usize = 8;
+/// 追加模板时与该身份已有模板的余弦去重阈值（≥ 视为同一张脸，跳过）
+pub const TEMPLATE_DEDUP_COS: f32 = 0.95;
+/// 每个身份（模板 kind + 称呼）的模板条目上限（含 enroll 原始条目）
+pub const TEMPLATE_CAP_PER_IDENTITY: usize = 24;
+/// 模板库里没有任何 owner 条目时的默认本人称呼
+pub const DEFAULT_OWNER_NAME: &str = "本人";
+
+pub fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+// ---------------------------------------------------------------- app state
+
+#[derive(Clone)]
+pub struct AppState {
+    pub root: PathBuf,
+    pub config_path: PathBuf,
+    pub paths: DataPaths,
+    pub version: String,
+    pub tool_dir: PathBuf,
+}
+
+impl AppState {
+    pub fn new(root: PathBuf) -> Self {
+        let config_path = root.join("config.yaml");
+        let paths = DataPaths::new(root.clone());
+        let tool_dir = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+            .unwrap_or_else(|| PathBuf::from("."));
+        Self { root, config_path, paths, version: env!("CARGO_PKG_VERSION").to_string(), tool_dir }
+    }
+
+    pub fn with_tool_dir(mut self, dir: PathBuf) -> Self {
+        self.tool_dir = dir;
+        self
+    }
+
+    pub fn base_dirs(&self) -> [PathBuf; 2] {
+        [self.paths.captures_dir(), self.paths.identity_dir()]
+    }
+
+    /// Resolve a stored media path (absolute or relative to root) and only
+    /// accept it when it stays inside `data/captures` or `data/identity`.
+    pub fn safe_media(&self, raw: &str) -> Option<String> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let p = Path::new(trimmed);
+        let joined = if p.is_absolute() { p.to_path_buf() } else { self.root.join(p) };
+        let norm = normalize_lexical(&joined)?;
+        let allowed = self.base_dirs().iter().any(|b| {
+            normalize_lexical(b).map(|bn| is_under(&bn, &norm)).unwrap_or(false)
+        });
+        if !allowed {
+            return None;
+        }
+        Some(norm.to_string_lossy().replace('\\', "/"))
+    }
+
+    /// 使用指导向导的状态目录：`<root>/var/state`（asset 协议只读放行此目录）。
+    pub fn preview_state_dir(&self) -> PathBuf {
+        self.root.join("var").join("state")
+    }
+
+    /// 只放行 `<root>/var/state` 下的 `probe_*.jpg` 与 `enroll_shot.jpg`；显式拒绝 `..`。
+    pub fn safe_state_media(&self, raw: &str) -> Option<String> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let p = Path::new(trimmed);
+        if p.components().any(|c| matches!(c, Component::ParentDir)) {
+            return None;
+        }
+        let joined = if p.is_absolute() { p.to_path_buf() } else { self.root.join(p) };
+        let norm = normalize_lexical(&joined)?;
+        let base = normalize_lexical(&self.preview_state_dir())?;
+        if !is_under(&base, &norm) {
+            return None;
+        }
+        let name = norm.file_name()?.to_str()?.to_ascii_lowercase();
+        let allowed = name == "enroll_shot.jpg" || (name.starts_with("probe_") && name.ends_with(".jpg"));
+        if !allowed {
+            return None;
+        }
+        Some(norm.to_string_lossy().replace('\\', "/"))
+    }
+}
+
+// ---------------------------------------------------------------- dist defaults (P3d)
+
+/// 内嵌默认配置模板：打包目录首次运行时自动写出为 `<root>/config.yaml`。
+pub const DEFAULT_CONFIG_YAML: &str = include_str!("../default-config.yaml");
+
+/// 解析数据根（含安装模式，见 `resolve_root_from_with`）。
+/// 测试/调用方可传 localappdata 覆盖环境变量。
+pub fn resolve_root_from_with(
+    args: &[String],
+    env_root: Option<&str>,
+    exe_path: Option<&Path>,
+    localappdata: Option<&str>,
+) -> Option<PathBuf> {
+    let mut i = 0usize;
+    while i < args.len() {
+        if args[i] == "--root" {
+            if let Some(v) = args.get(i + 1) {
+                if !v.trim().is_empty() {
+                    return Some(PathBuf::from(v));
+                }
+            }
+        } else if let Some(v) = args[i].strip_prefix("--root=") {
+            if !v.trim().is_empty() {
+                return Some(PathBuf::from(v));
+            }
+        }
+        i += 1;
+    }
+    if let Some(v) = env_root {
+        let t = v.trim();
+        if !t.is_empty() {
+            return Some(PathBuf::from(t));
+        }
+    }
+    let exe_dir = exe_path
+        .and_then(|p| p.parent())
+        .filter(|d| !d.as_os_str().is_empty())
+        .map(|d| d.to_path_buf());
+    if let Some(dir) = &exe_dir {
+        // 安装模式：exe 同目录存在 installed.flag → 数据根固定为 %LOCALAPPDATA%\room-watch
+        if dir.join("installed.flag").is_file() {
+            if let Some(lad) = localappdata.map(|s| s.trim()).filter(|s| !s.is_empty()) {
+                return Some(PathBuf::from(lad).join("room-watch"));
+            }
+        }
+    }
+    exe_dir
+}
+
+/// 解析数据根：`--root DIR` / `--root=DIR` > 环境变量 `RW_ROOT` >
+/// 若 `exe_dir/installed.flag` 存在则 `%LOCALAPPDATA%\room-watch`（空/无则回落 exe 目录）>
+/// 否则 exe 所在目录（便携模式）。全部缺失时返回 None（调用方回退当前目录）。
+pub fn resolve_root_from(args: &[String], env_root: Option<&str>, exe_path: Option<&Path>) -> Option<PathBuf> {
+    let lad = std::env::var("LOCALAPPDATA").ok();
+    resolve_root_from_with(args, env_root, exe_path, lad.as_deref())
+}
+
+/// 安装模式下模板里 `models/` 前缀替换为目标目录（如 `<exe_dir>/models/`）。
+pub fn installed_model_prefix(exe_dir: &Path) -> String {
+    let dir = exe_dir.to_string_lossy().replace('\\', "/");
+    let dir = dir.trim_end_matches('/');
+    format!("{dir}/models/")
+}
+
+/// 把默认配置模板里的 `models/` 前缀替换为 `model_prefix`（正斜杠目录，如 `C:/app/models/`）。
+/// `data/`、`var/` 等其余相对路径保持不变（仍相对数据根）。
+pub fn render_default_config(template: &str, model_prefix: &str) -> String {
+    let mut p = model_prefix.trim().replace('\\', "/");
+    while p.ends_with('/') {
+        p.pop();
+    }
+    let repl = format!("{p}/");
+    template.replace("models/", &repl)
+}
+
+fn same_path(a: &Path, b: &Path) -> bool {
+    match (normalize_lexical(a), normalize_lexical(b)) {
+        (Some(x), Some(y)) => path_key(&x) == path_key(&y),
+        _ => false,
+    }
+}
+
+/// `ensure_default_config` 的可测版本：显式传入 exe 目录与 LOCALAPPDATA。
+/// 安装模式下（exe 目录有 installed.flag 且 root == `<LOCALAPPDATA>/room-watch`）写入的
+/// 默认配置把模型路径改为安装目录绝对路径。
+pub fn ensure_default_config_with(
+    root: &Path,
+    exe_dir: Option<&Path>,
+    localappdata: Option<&str>,
+) -> Result<bool, String> {
+    let path = root.join("config.yaml");
+    if path.exists() {
+        return Ok(false);
+    }
+    let installed = match (exe_dir, localappdata.map(|s| s.trim()).filter(|s| !s.is_empty())) {
+        (Some(dir), Some(lad)) => {
+            dir.join("installed.flag").is_file() && same_path(root, &PathBuf::from(lad).join("room-watch"))
+        }
+        _ => false,
+    };
+    let body = if installed {
+        render_default_config(DEFAULT_CONFIG_YAML, &installed_model_prefix(exe_dir.unwrap()))
+    } else {
+        DEFAULT_CONFIG_YAML.to_string()
+    };
+    fs::create_dir_all(root).map_err(|e| format!("创建数据目录失败 {}：{e}", root.display()))?;
+    fs::write(&path, body).map_err(|e| format!("写入默认配置失败 {}：{e}", path.display()))?;
+    Ok(true)
+}
+
+/// 首次运行：`<root>/config.yaml` 不存在时写入内嵌默认模板；已存在不覆盖。
+/// 返回 `true` 表示本次新建了配置。
+pub fn ensure_default_config(root: &Path) -> Result<bool, String> {
+    let exe_dir = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.to_path_buf()));
+    let lad = std::env::var("LOCALAPPDATA").ok();
+    ensure_default_config_with(root, exe_dir.as_deref(), lad.as_deref())
+}
+
+// ---------------------------------------------------------------- path helpers
+
+/// Lexical path normalization (no filesystem access): drops `.`, resolves `..`.
+pub fn normalize_lexical(p: &Path) -> Option<PathBuf> {
+    let mut out = PathBuf::new();
+    for c in p.components() {
+        match c {
+            Component::Prefix(_) | Component::RootDir => out.push(c.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() {
+                    return None;
+                }
+            }
+            Component::Normal(s) => out.push(s),
+        }
+    }
+    Some(out)
+}
+
+fn path_key(p: &Path) -> String {
+    let s = p.to_string_lossy().replace('\\', "/");
+    if cfg!(windows) { s.to_lowercase() } else { s }
+}
+
+pub fn is_under(base: &Path, p: &Path) -> bool {
+    let b = path_key(base);
+    let t = path_key(p);
+    let b = b.trim_end_matches('/');
+    if b.is_empty() {
+        return false;
+    }
+    t == b || t.starts_with(&format!("{b}/"))
+}
+
+// ---------------------------------------------------------------- status / events / captures / vision summary
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct AgentRecentEvent {
+    pub id: i64,
+    pub ts_ms: i64,
+    pub at: String,
+    pub kind: String,
+    pub label: String,
+    pub name: Option<String>,
+    pub hits: u32,
+    pub prompt: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct AgentStatus {
+    pub online: bool,
+    pub state: String,
+    pub pid: Option<u32>,
+    pub pid_alive: bool,
+    pub heartbeat_fresh: bool,
+    pub heartbeat_age_seconds: Option<f64>,
+    pub stale_after_seconds: u64,
+    pub started_at: Option<String>,
+    pub heartbeat_at: Option<String>,
+    pub source: Option<String>,
+    pub frames: Option<u64>,
+    pub events_today: Option<u64>,
+    pub last_event_at: Option<String>,
+    pub last_error: Option<String>,
+    pub dry_run: Option<bool>,
+    pub recording: Option<bool>,
+    pub paused: bool,
+    pub stop_requested: bool,
+    pub recent_events: Vec<AgentRecentEvent>,
+    pub note: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct StatusPayload {
+    pub online: bool,
+    pub state: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    pub paused: bool,
+    pub heartbeat_fresh: bool,
+    pub heartbeat_age_seconds: Option<f64>,
+    pub stale_after_seconds: u64,
+    pub started_at: Option<String>,
+    pub heartbeat_at: Option<String>,
+    pub source: Option<String>,
+    pub frames: Option<u64>,
+    pub events_today: Option<u64>,
+    pub last_event_at: Option<String>,
+    pub last_error: Option<String>,
+    pub dry_run: Option<bool>,
+    pub recording: Option<bool>,
+    pub note: Option<String>,
+    pub recent_events: Vec<AgentRecentEvent>,
+}
+
+impl StatusPayload {
+    pub fn err(msg: String) -> Self {
+        Self {
+            online: false,
+            state: "offline".into(),
+            error: Some(msg),
+            paused: false,
+            heartbeat_fresh: false,
+            heartbeat_age_seconds: None,
+            stale_after_seconds: 0,
+            started_at: None,
+            heartbeat_at: None,
+            source: None,
+            frames: None,
+            events_today: None,
+            last_event_at: None,
+            last_error: None,
+            dry_run: None,
+            recording: None,
+            note: None,
+            recent_events: Vec::new(),
+        }
+    }
+}
+
+impl From<AgentStatus> for StatusPayload {
+    fn from(s: AgentStatus) -> Self {
+        Self {
+            online: s.online,
+            state: if s.state.is_empty() { "offline".into() } else { s.state },
+            error: None,
+            paused: s.paused,
+            heartbeat_fresh: s.heartbeat_fresh,
+            heartbeat_age_seconds: s.heartbeat_age_seconds,
+            stale_after_seconds: s.stale_after_seconds,
+            started_at: s.started_at,
+            heartbeat_at: s.heartbeat_at,
+            source: s.source,
+            frames: s.frames,
+            events_today: s.events_today,
+            last_event_at: s.last_event_at,
+            last_error: s.last_error,
+            dry_run: s.dry_run,
+            recording: s.recording,
+            note: s.note,
+            recent_events: s.recent_events,
+        }
+    }
+}
+
+pub fn run_status(state: &AppState) -> StatusPayload {
+    let Some(cli) = resolve_tool(state, "rw-agent-cli.exe") else {
+        return StatusPayload::err("未找到 rw-agent-cli.exe（应与 rw-app 位于同一目录）".into());
+    };
+    let args: Vec<String> = vec![
+        "status".into(),
+        "--json".into(),
+        "--root".into(),
+        state.root.to_string_lossy().to_string(),
+    ];
+    match run_tool(&cli, &args, Duration::from_secs(10)) {
+        Ok(out) => {
+            let txt = out.stdout.trim();
+            if txt.is_empty() {
+                return StatusPayload::err(format!(
+                    "rw-agent-cli 无输出（exit={}）：{}",
+                    out.code,
+                    out.stderr.trim()
+                ));
+            }
+            match serde_json::from_str::<AgentStatus>(txt) {
+                Ok(st) => StatusPayload::from(st),
+                Err(e) => StatusPayload::err(format!("agent 状态输出无法解析：{e}")),
+            }
+        }
+        Err(e) => StatusPayload::err(e),
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct EventRow {
+    pub id: i64,
+    pub ts_ms: i64,
+    pub kind: String,
+    pub label: String,
+    pub name: Option<String>,
+    pub hits: u32,
+    pub prompt: bool,
+    pub snapshot_path: Option<String>,
+    pub video_path: Option<String>,
+    /// 录像仍在写入/收尾中（前端显示「录像生成中」不可点）
+    pub video_pending: bool,
+}
+
+fn sidecar_path(video: &Path, suffix: &str) -> PathBuf {
+    let mut s = video.as_os_str().to_os_string();
+    s.push(suffix);
+    PathBuf::from(s)
+}
+
+/// 录像展示状态：返回 `(可播放路径, 是否生成中)`。
+/// `<video>.recording` 存在 = ffmpeg 仍在写或收尾失败，文件不可播；
+/// 无该标记且文件存在非空 = 可播（兼容旧版没有 sidecar 的已收尾文件）。
+pub fn video_media_state(state: &AppState, raw: &str) -> (Option<String>, bool) {
+    let Some(norm) = state.safe_media(raw) else {
+        return (None, false);
+    };
+    let p = PathBuf::from(&norm);
+    if sidecar_path(&p, ".recording").is_file() {
+        return (None, true);
+    }
+    let ready = fs::metadata(&p).map(|m| m.is_file() && m.len() > 0).unwrap_or(false);
+    if ready {
+        (Some(norm), false)
+    } else {
+        (None, false)
+    }
+}
+
+pub fn list_events_impl(state: &AppState, limit: u32, offset: u32) -> Result<Vec<EventRow>, String> {
+    let db = state.paths.outbox_db();
+    if !db.exists() {
+        return Ok(Vec::new());
+    }
+    let conn = Connection::open_with_flags(&db, OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .map_err(|e| format!("打开事件库失败：{e}"))?;
+    let _ = conn.busy_timeout(Duration::from_millis(2000));
+    let lim = if limit == 0 { 50 } else { limit.min(1000) } as i64;
+    let off = offset as i64;
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, ts_ms, kind, label, name, hits, prompt, snapshot_path, video_path \
+             FROM events ORDER BY ts_ms DESC, id DESC LIMIT ?1 OFFSET ?2",
+        )
+        .map_err(|e| format!("查询事件失败：{e}"))?;
+    let rows = stmt
+        .query_map(rusqlite::params![lim, off], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, Option<String>>(4)?,
+                r.get::<_, i64>(5)?,
+                r.get::<_, i64>(6)?,
+                r.get::<_, Option<String>>(7)?,
+                r.get::<_, Option<String>>(8)?,
+            ))
+        })
+        .map_err(|e| format!("查询事件失败：{e}"))?;
+    let mut out = Vec::new();
+    for row in rows {
+        let (id, ts_ms, kind, label, name, hits, prompt, snap, vid) =
+            row.map_err(|e| format!("读取事件失败：{e}"))?;
+        let (video_path, video_pending) = match vid.as_deref() {
+            Some(v) => video_media_state(state, v),
+            None => (None, false),
+        };
+        out.push(EventRow {
+            id,
+            ts_ms,
+            kind,
+            label,
+            name,
+            hits: hits.max(0) as u32,
+            prompt: prompt != 0,
+            snapshot_path: snap.as_deref().and_then(|s| state.safe_media(s)),
+            video_path,
+            video_pending,
+        });
+    }
+    Ok(out)
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct CaptureItem {
+    pub time: String,
+    pub jpg: String,
+    pub mp4: Option<String>,
+    /// 录像仍在写入/收尾中（前端显示「录像生成中」）
+    pub mp4_pending: bool,
+    pub bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct CaptureDay {
+    pub date: String,
+    pub items: Vec<CaptureItem>,
+}
+
+fn is_date_name(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() == 10
+        && b[0..4].iter().all(|c| c.is_ascii_digit())
+        && b[4] == b'-'
+        && b[5..7].iter().all(|c| c.is_ascii_digit())
+        && b[7] == b'-'
+        && b[8..10].iter().all(|c| c.is_ascii_digit())
+}
+
+pub fn list_captures_impl(state: &AppState, limit: u32) -> Vec<CaptureDay> {
+    let base = state.paths.captures_dir();
+    let max = if limit == 0 { 100 } else { limit.min(2000) } as usize;
+    let Ok(rd) = fs::read_dir(&base) else {
+        return Vec::new();
+    };
+    let mut dates: Vec<String> = rd
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_type().map(|t| t.is_dir()).unwrap_or(false))
+        .filter_map(|e| e.file_name().into_string().ok())
+        .filter(|n| is_date_name(n))
+        .collect();
+    dates.sort_by(|a, b| b.cmp(a));
+
+    let mut days = Vec::new();
+    let mut total = 0usize;
+    for date in dates {
+        if total >= max {
+            break;
+        }
+        let day_dir = base.join(&date);
+        let Ok(rd) = fs::read_dir(&day_dir) else {
+            continue;
+        };
+        let mut lower_paths: HashMap<String, PathBuf> = HashMap::new();
+        let mut jpgs: Vec<(String, String, PathBuf, u64)> = Vec::new();
+        for e in rd.flatten() {
+            if !e.file_type().map(|t| t.is_file()).unwrap_or(false) {
+                continue;
+            }
+            let name = e.file_name().to_string_lossy().to_string();
+            let lower = name.to_ascii_lowercase();
+            let path = e.path();
+            lower_paths.insert(lower.clone(), path.clone());
+            if let Some(stem_lower) = lower.strip_suffix(".jpg") {
+                let bytes = e.metadata().map(|m| m.len()).unwrap_or(0);
+                let time = name[..name.len() - 4].to_string();
+                jpgs.push((stem_lower.to_string(), time, path, bytes));
+            }
+        }
+        jpgs.sort_by(|a, b| b.1.cmp(&a.1));
+        let mut items = Vec::new();
+        for (stem_lower, time, jpg_path, bytes) in jpgs {
+            if total >= max {
+                break;
+            }
+            let mp4_key = format!("{stem_lower}.mp4");
+            let pending = lower_paths.contains_key(&format!("{mp4_key}.recording"));
+            let mp4 = if pending {
+                None
+            } else {
+                lower_paths
+                    .get(&mp4_key)
+                    .filter(|p| {
+                        fs::metadata(p).map(|m| m.is_file() && m.len() > 0).unwrap_or(false)
+                    })
+                    .map(|p| p.to_string_lossy().replace('\\', "/"))
+            };
+            items.push(CaptureItem {
+                time,
+                jpg: jpg_path.to_string_lossy().replace('\\', "/"),
+                mp4,
+                mp4_pending: pending,
+                bytes,
+            });
+            total += 1;
+        }
+        if !items.is_empty() {
+            days.push(CaptureDay { date, items });
+        }
+    }
+    days
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct StrangerRow {
+    pub cluster_id: i64,
+    pub person_id: i64,
+    pub hits: u32,
+    pub first_seen: i64,
+    pub last_seen: i64,
+    pub best_face_path: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct VisionSummary {
+    pub available: bool,
+    pub stranger_pending: u32,
+    pub strangers: Vec<StrangerRow>,
+    pub error: Option<String>,
+}
+
+pub fn vision_summary_impl(state: &AppState) -> VisionSummary {
+    let db = state.paths.vision_db();
+    if !db.exists() {
+        return VisionSummary { available: false, stranger_pending: 0, strangers: Vec::new(), error: None };
+    }
+    let res = (|| -> Result<Vec<StrangerRow>, String> {
+        let conn = Connection::open_with_flags(&db, OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .map_err(|e| format!("打开识别库失败：{e}"))?;
+        let _ = conn.busy_timeout(Duration::from_millis(2000));
+        let mut stmt = conn
+            .prepare(
+                "SELECT c.id, c.person_id, c.hits, c.first_seen, c.last_seen, c.best_face_path \
+                 FROM clusters c JOIN persons p ON p.id = c.person_id \
+                 WHERE p.kind = 'stranger' ORDER BY c.last_seen DESC, c.id DESC",
+            )
+            .map_err(|e| format!("查询待辨认人物失败：{e}"))?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, i64>(3)?,
+                    r.get::<_, i64>(4)?,
+                    r.get::<_, Option<String>>(5)?,
+                ))
+            })
+            .map_err(|e| format!("查询待辨认人物失败：{e}"))?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (cluster_id, person_id, hits, first_seen, last_seen, face) =
+                row.map_err(|e| format!("读取待辨认人物失败：{e}"))?;
+            out.push(StrangerRow {
+                cluster_id,
+                person_id,
+                hits: hits.max(0) as u32,
+                first_seen,
+                last_seen,
+                best_face_path: face.as_deref().and_then(|s| state.safe_media(s)),
+            });
+        }
+        Ok(out)
+    })();
+    match res {
+        Ok(v) => VisionSummary { available: true, stranger_pending: v.len() as u32, strangers: v, error: None },
+        Err(e) => VisionSummary { available: false, stranger_pending: 0, strangers: Vec::new(), error: Some(e) },
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AppInfo {
+    pub root: String,
+    pub config_path: String,
+    pub version: String,
+    pub config_loaded: bool,
+    pub config_error: Option<String>,
+    pub selftest_page: Option<String>,
+    /// 是否自检模式（RW_UI_SELFTEST=1 或 --selftest）；前端据此不自动弹出首次引导。
+    pub selftest: bool,
+}
+
+pub fn app_info_impl(state: &AppState) -> AppInfo {
+    let (loaded, err) = if state.config_path.exists() {
+        match load_config_with_root(&state.config_path, Some(&state.root)) {
+            Ok(_) => (true, None),
+            Err(e) => (false, Some(e)),
+        }
+    } else {
+        (false, Some(format!("未找到配置文件：{}", state.config_path.display())))
+    };
+    let selftest_page = std::env::var("RW_UI_SELFTEST_PAGE")
+        .ok()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| matches!(s.as_str(), "overview" | "people" | "album" | "events" | "settings"));
+    let selftest = std::env::var("RW_UI_SELFTEST").map(|v| v == "1").unwrap_or(false)
+        || std::env::args().any(|a| a == "--selftest");
+    AppInfo {
+        root: state.root.to_string_lossy().replace('\\', "/"),
+        config_path: state.config_path.to_string_lossy().replace('\\', "/"),
+        version: state.version.clone(),
+        config_loaded: loaded,
+        config_error: err,
+        selftest_page,
+        selftest,
+    }
+}
+
+// ---------------------------------------------------------------- template library (data/identity/templates.json)
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TemplateEntry {
+    pub name: String,
+    pub kind: String,
+    pub variant: String,
+    pub emb: Vec<f32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct TemplateFile {
+    #[serde(default)]
+    pub templates: Vec<TemplateEntry>,
+}
+
+pub fn template_path(state: &AppState, cfg: &AppConfig) -> PathBuf {
+    let from_cfg = cfg
+        .identity
+        .as_ref()
+        .and_then(|v| v.get("store").or_else(|| v.get("templates")))
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(|s| rw_core::paths::resolve_from(&state.root, s));
+    from_cfg.unwrap_or_else(|| state.paths.identity_dir().join("templates.json"))
+}
+
+pub fn load_template_file(path: &Path) -> Result<TemplateFile, String> {
+    if !path.exists() {
+        return Ok(TemplateFile::default());
+    }
+    let s = fs::read_to_string(path).map_err(|e| format!("读取模板库失败 {}：{e}", path.display()))?;
+    if s.trim().is_empty() {
+        return Ok(TemplateFile::default());
+    }
+    serde_json::from_str::<TemplateFile>(&s).map_err(|e| format!("解析模板库失败 {}：{e}", path.display()))
+}
+
+pub fn save_template_file(path: &Path, file: &TemplateFile) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent).map_err(|e| format!("创建模板目录失败 {}：{e}", parent.display()))?;
+        }
+    }
+    let body = serde_json::to_string_pretty(file).map_err(|e| format!("序列化模板库失败：{e}"))?;
+    let tmp = path.with_extension("json.tmp");
+    fs::write(&tmp, &body).map_err(|e| format!("写入模板库临时文件失败：{e}"))?;
+    if fs::rename(&tmp, path).is_err() {
+        let _ = fs::remove_file(&tmp);
+        fs::write(path, &body).map_err(|e| format!("写入模板库失败 {}：{e}", path.display()))?;
+    }
+    Ok(())
+}
+
+/// 把模板文件转成 rw-vision `TemplateStore`（用于验证新模板能被 best_match 命中）。
+pub fn template_store_from_file(file: &TemplateFile) -> Result<TemplateStore, String> {
+    let mut store = TemplateStore::new();
+    for t in &file.templates {
+        let kind = PersonKind::from_str(&t.kind).ok_or_else(|| format!("模板库 kind 非法：{}", t.kind))?;
+        let mut v = [0f32; EMBED_DIM];
+        let n = t.emb.len().min(EMBED_DIM);
+        v[..n].copy_from_slice(&t.emb[..n]);
+        store.add(&t.name, kind, Embedding(v), &t.variant);
+    }
+    Ok(store)
+}
+
+fn emb_blob_to_embedding(b: &[u8]) -> Embedding {
+    let mut v = [0f32; EMBED_DIM];
+    let n = (b.len() / 4).min(EMBED_DIM);
+    for i in 0..n {
+        let mut a = [0u8; 4];
+        a.copy_from_slice(&b[i * 4..i * 4 + 4]);
+        v[i] = f32::from_le_bytes(a);
+    }
+    Embedding(v).l2_normalized()
+}
+
+// ---------------------------------------------------------------- people
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct OwnerInfo {
+    pub registered: bool,
+    pub name: Option<String>,
+    pub templates_count: u32,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PersonCard {
+    pub person_id: i64,
+    pub cluster_id: i64,
+    pub kind: String,
+    pub name: Option<String>,
+    pub hits: u32,
+    pub first_seen: i64,
+    pub last_seen: i64,
+    pub best_face_path: Option<String>,
+    pub prompted_at: Option<i64>,
+    pub embeddings_count: u32,
+    pub recent_embedding_id: Option<i64>,
+    pub templates_count: u32,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PeoplePayload {
+    pub available: bool,
+    pub error: Option<String>,
+    pub owner: OwnerInfo,
+    pub people: Vec<PersonCard>,
+}
+
+pub fn list_people_impl(state: &AppState) -> PeoplePayload {
+    let cfg = load_config_with_root(&state.config_path, Some(&state.root)).unwrap_or_default();
+    let tpl_path = template_path(state, &cfg);
+    let mut error: Option<String> = None;
+    let file = match load_template_file(&tpl_path) {
+        Ok(f) => f,
+        Err(e) => {
+            error = Some(e);
+            TemplateFile::default()
+        }
+    };
+    let mut counts: HashMap<String, u32> = HashMap::new();
+    for t in &file.templates {
+        *counts.entry(t.name.clone()).or_insert(0) += 1;
+    }
+    let mut owner = OwnerInfo::default();
+    if let Some(t) = file.templates.iter().find(|t| t.kind == "owner") {
+        owner.registered = true;
+        owner.name = Some(t.name.clone());
+        owner.templates_count = file.templates.iter().filter(|x| x.kind == "owner" && x.name == t.name).count() as u32;
+    }
+
+    let db = state.paths.vision_db();
+    if !db.exists() {
+        return PeoplePayload { available: false, error, owner, people: Vec::new() };
+    }
+    let res = (|| -> Result<Vec<PersonCard>, String> {
+        let conn = Connection::open_with_flags(&db, OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .map_err(|e| format!("打开识别库失败：{e}"))?;
+        let _ = conn.busy_timeout(Duration::from_millis(2000));
+        let mut stmt = conn
+            .prepare(
+                "SELECT p.id, p.kind, p.name, c.id, c.hits, c.first_seen, c.last_seen, c.best_face_path, c.prompted_at, \
+                 (SELECT COUNT(*) FROM embeddings e WHERE e.cluster_id = c.id), \
+                 (SELECT MAX(e.id) FROM embeddings e WHERE e.cluster_id = c.id) \
+                 FROM persons p JOIN clusters c ON c.person_id = p.id \
+                 ORDER BY CASE p.kind WHEN 'owner' THEN 0 WHEN 'known' THEN 1 WHEN 'stranger' THEN 2 \
+                          WHEN 'ignored' THEN 3 WHEN 'blocked' THEN 4 ELSE 5 END, c.last_seen DESC, c.id DESC",
+            )
+            .map_err(|e| format!("查询人物失败：{e}"))?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                    r.get::<_, i64>(3)?,
+                    r.get::<_, i64>(4)?,
+                    r.get::<_, i64>(5)?,
+                    r.get::<_, i64>(6)?,
+                    r.get::<_, Option<String>>(7)?,
+                    r.get::<_, Option<i64>>(8)?,
+                    r.get::<_, i64>(9)?,
+                    r.get::<_, Option<i64>>(10)?,
+                ))
+            })
+            .map_err(|e| format!("查询人物失败：{e}"))?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (person_id, kind, name, cluster_id, hits, first_seen, last_seen, face, prompted_at, emb_count, recent_emb) =
+                row.map_err(|e| format!("读取人物失败：{e}"))?;
+            out.push(PersonCard {
+                person_id,
+                cluster_id,
+                kind,
+                templates_count: name.as_ref().and_then(|n| counts.get(n).copied()).unwrap_or(0),
+                name,
+                hits: hits.max(0) as u32,
+                first_seen,
+                last_seen,
+                best_face_path: face.as_deref().and_then(|s| state.safe_media(s)),
+                prompted_at,
+                embeddings_count: emb_count.max(0) as u32,
+                recent_embedding_id: recent_emb,
+            });
+        }
+        Ok(out)
+    })();
+    match res {
+        Ok(people) => {
+            if owner.name.is_none() {
+                if let Some(p) = people.iter().find(|p| p.kind == "owner") {
+                    owner.registered = true;
+                    owner.name = p.name.clone();
+                    owner.templates_count = p.templates_count;
+                }
+            }
+            PeoplePayload { available: true, error, owner, people }
+        }
+        Err(e) => PeoplePayload { available: false, error: Some(e), owner, people: Vec::new() },
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(default)]
+pub struct MarkPersonReq {
+    pub person_id: i64,
+    pub cluster_id: i64,
+    pub action: String,
+    pub name: Option<String>,
+    pub kind: Option<String>,
+    pub embedding_id: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct MarkResult {
+    pub ok: bool,
+    pub action: String,
+    pub person_id: i64,
+    pub cluster_id: Option<i64>,
+    pub new_cluster_id: Option<i64>,
+    pub new_person_id: Option<i64>,
+    pub name: Option<String>,
+    pub message: String,
+    pub templates_added: u32,
+    /// 写入后该身份（kind + 称呼）的模板总数
+    pub templates_total: u32,
+    /// 因余弦去重或达到上限而未追加的条数
+    pub templates_skipped: u32,
+    /// 该身份模板已达上限（TEMPLATE_CAP_PER_IDENTITY）
+    pub templates_capped: bool,
+}
+
+/// 现有 owner 模板的称呼（templates.json 里首个 kind=="owner" 的 name）。
+fn existing_owner_name(file: &TemplateFile) -> Option<String> {
+    file.templates.iter().find(|t| t.kind == "owner").map(|t| t.name.clone())
+}
+
+/// 模板条目 → 归一化 Embedding（长度不足补零）。
+fn entry_embedding(t: &TemplateEntry) -> Embedding {
+    let mut v = [0f32; EMBED_DIM];
+    let n = t.emb.len().min(EMBED_DIM);
+    v[..n].copy_from_slice(&t.emb[..n]);
+    Embedding(v).l2_normalized()
+}
+
+/// 生成该身份下未被占用的 variant 名。
+fn unique_variant(used: &std::collections::HashSet<String>, i: usize) -> String {
+    let mut n = used.len();
+    loop {
+        let v = format!("mark_{n}_{i}");
+        if !used.contains(&v) {
+            return v;
+        }
+        n += 1;
+    }
+}
+
+/// 把模板文件字节级还原到改动前（原本不存在则删除新建文件）。
+fn restore_template_bytes(path: &Path, raw_before: &Option<Vec<u8>>) -> Result<(), String> {
+    match raw_before {
+        Some(b) => fs::write(path, b).map_err(|e| format!("写回旧模板库失败：{e}")),
+        None => match fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(format!("清理新写入的模板库失败：{e}")),
+        },
+    }
+}
+
+pub fn validate_person_name(raw: &str) -> Result<String, String> {
+    let t = raw.trim();
+    if t.is_empty() {
+        return Err("称呼不能为空".into());
+    }
+    let n = t.chars().count();
+    if n > 32 {
+        return Err("称呼不能超过 32 个字符".into());
+    }
+    if t.chars().any(|c| c.is_control()) {
+        return Err("称呼不能包含控制字符".into());
+    }
+    Ok(t.to_string())
+}
+
+fn cluster_config_of(cfg: &AppConfig) -> ClusterConfig {
+    ClusterConfig {
+        cluster_threshold: cfg.vision.thresholds.cluster,
+        prompt_after_hits: cfg.vision.stranger.prompt_after_hits,
+        hit_dedup_ms: (cfg.vision.stranger.hit_dedup_seconds as i64) * 1000,
+    }
+}
+
+fn collect_cluster_embeddings(conn: &Connection, cluster_id: i64) -> Result<Vec<(Embedding, f32)>, String> {
+    let mut out: Vec<(Embedding, f32)> = Vec::new();
+    {
+        let mut stmt = conn
+            .prepare("SELECT vec, quality FROM cluster_reps WHERE cluster_id=?1 ORDER BY quality DESC, idx ASC LIMIT ?2")
+            .map_err(|e| format!("读取簇代表失败：{e}"))?;
+        let rows = stmt
+            .query_map(rusqlite::params![cluster_id, MAX_REPS as i64], |r| {
+                Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, f32>(1)?))
+            })
+            .map_err(|e| format!("读取簇代表失败：{e}"))?;
+        for r in rows {
+            let (b, q) = r.map_err(|e| format!("读取簇代表失败：{e}"))?;
+            out.push((emb_blob_to_embedding(&b), if q.is_finite() { q } else { 0.5 }));
+        }
+    }
+    if out.is_empty() {
+        let mut stmt = conn
+            .prepare("SELECT vec, quality FROM embeddings WHERE cluster_id=?1 ORDER BY quality DESC, id ASC LIMIT ?2")
+            .map_err(|e| format!("读取出现记录失败：{e}"))?;
+        let rows = stmt
+            .query_map(rusqlite::params![cluster_id, MAX_REPS as i64], |r| {
+                Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, f32>(1)?))
+            })
+            .map_err(|e| format!("读取出现记录失败：{e}"))?;
+        for r in rows {
+            let (b, q) = r.map_err(|e| format!("读取出现记录失败：{e}"))?;
+            out.push((emb_blob_to_embedding(&b), if q.is_finite() { q } else { 0.5 }));
+        }
+    }
+    if out.is_empty() {
+        if let Some(blob) = conn
+            .query_row("SELECT centroid FROM clusters WHERE id=?1", rusqlite::params![cluster_id], |r| {
+                r.get::<_, Vec<u8>>(0)
+            })
+            .optional()
+            .map_err(|e| format!("读取簇质心失败：{e}"))?
+        {
+            out.push((emb_blob_to_embedding(&blob), 0.5));
+        }
+    }
+    // 质量优先：quality 越大越好（非 finite 已在上面按 0.5 处理），同质量保留原顺序
+    out.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+    Ok(out)
+}
+
+fn rollback_person(db: &Path, person_id: i64, kind: &str, name: Option<&str>) -> Result<(), String> {
+    let conn = Connection::open(db).map_err(|e| e.to_string())?;
+    conn.execute(
+        "UPDATE persons SET kind=?1, name=?2 WHERE id=?3",
+        rusqlite::params![kind, name, person_id],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+pub fn mark_person_impl(state: &AppState, req: &MarkPersonReq) -> Result<MarkResult, String> {
+    let cfg = load_config_with_root(&state.config_path, Some(&state.root))?;
+    let db = state.paths.vision_db();
+    if !db.exists() {
+        return Err("识别库不存在，尚未建立人物档案".into());
+    }
+    let action = req.action.trim().to_ascii_lowercase();
+
+    // validate person + cluster before any write
+    let meta: Option<(String, Option<String>)> = {
+        let conn = Connection::open_with_flags(&db, OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .map_err(|e| format!("打开识别库失败：{e}"))?;
+        conn.query_row(
+            "SELECT p.kind, p.name FROM persons p JOIN clusters c ON c.person_id = p.id WHERE p.id=?1 AND c.id=?2",
+            rusqlite::params![req.person_id, req.cluster_id],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)),
+        )
+        .optional()
+        .map_err(|e| format!("查询人物失败：{e}"))?
+    };
+    let Some((old_kind, old_name)) = meta else {
+        return Err(format!(
+            "未找到对应的人物或人物簇（person_id={}，cluster_id={}）",
+            req.person_id, req.cluster_id
+        ));
+    };
+
+    let mut index = StrangerIndex::open(&db, cluster_config_of(&cfg))?;
+
+    match action.as_str() {
+        "name" => {
+            let kind_role = req.kind.as_deref().unwrap_or("guest").trim().to_ascii_lowercase();
+            if !matches!(kind_role.as_str(), "owner" | "family" | "guest" | "known") {
+                return Err(format!("不支持的人物类型：{}", req.kind.as_deref().unwrap_or("")));
+            }
+            let tpl_path = template_path(state, &cfg);
+            // 先读旧模板文件：解析错误在任何写入之前失败，同时留作回滚备份（字节级还原）
+            let mut file = load_template_file(&tpl_path)?;
+            let raw_before = fs::read(&tpl_path).ok();
+
+            // 身份 = (模板 kind, 称呼)：owner 沿用现有 owner 模板名，其余用输入姓名
+            let is_owner = kind_role == "owner";
+            let name = if is_owner {
+                existing_owner_name(&file).unwrap_or_else(|| DEFAULT_OWNER_NAME.to_string())
+            } else {
+                validate_person_name(req.name.as_deref().unwrap_or(""))?
+            };
+            let tpl_kind = if is_owner { PersonKind::Owner } else { PersonKind::Known };
+            let tpl_kind_str = tpl_kind.as_str().to_string();
+
+            // collect representative embeddings before touching the DB（已按 quality 降序）
+            let reps: Vec<(Embedding, f32)> = {
+                let conn = Connection::open_with_flags(&db, OpenFlags::SQLITE_OPEN_READ_ONLY)
+                    .map_err(|e| format!("打开识别库失败：{e}"))?;
+                let v = collect_cluster_embeddings(&conn, req.cluster_id)?;
+                v.into_iter().take(MAX_REPS).collect()
+            };
+            if reps.is_empty() {
+                return Err("该人物簇暂无可写入模板的人脸特征".into());
+            }
+
+            // 该身份已有模板（含 enroll 原始条目）：只追加，不删旧；余弦去重 + 每身份封顶
+            let mut known_embs: Vec<Embedding> = Vec::new();
+            let mut used_variants: std::collections::HashSet<String> = std::collections::HashSet::new();
+            for t in &file.templates {
+                if t.kind == tpl_kind_str && t.name == name {
+                    known_embs.push(entry_embedding(t));
+                    used_variants.insert(t.variant.clone());
+                }
+            }
+            let mut total = known_embs.len();
+            let mut capped = total >= TEMPLATE_CAP_PER_IDENTITY;
+
+            index.name_person_as(req.person_id, if is_owner { "owner" } else { "known" }, &name)?;
+
+            let mut added: Vec<TemplateEntry> = Vec::new();
+            let mut skipped = 0u32;
+            for (i, (emb, _q)) in reps.iter().enumerate() {
+                if total >= TEMPLATE_CAP_PER_IDENTITY {
+                    capped = true;
+                    skipped += 1;
+                    continue;
+                }
+                if known_embs.iter().any(|e| e.cosine(emb) >= TEMPLATE_DEDUP_COS) {
+                    skipped += 1;
+                    continue;
+                }
+                let entry = TemplateEntry {
+                    name: name.clone(),
+                    kind: tpl_kind_str.clone(),
+                    variant: unique_variant(&used_variants, i),
+                    emb: emb.0.to_vec(),
+                };
+                used_variants.insert(entry.variant.clone());
+                known_embs.push(emb.l2_normalized());
+                file.templates.push(entry.clone());
+                added.push(entry);
+                total += 1;
+            }
+            let added_n = added.len() as u32;
+
+            // 保存 + 回读验证：用「新追加的第一条」向量确认能命中该身份（无新增则无需验证）
+            let probe: Option<Embedding> = added.first().map(entry_embedding);
+            let write_res = save_template_file(&tpl_path, &file).and_then(|_| {
+                let Some(probe) = &probe else { return Ok(()) };
+                let saved = load_template_file(&tpl_path)?;
+                let store = template_store_from_file(&saved)?;
+                match store.best_match(probe) {
+                    Some((n, k, _s)) if n == name && k == tpl_kind => Ok(()),
+                    other => Err(format!(
+                        "新模板写入后未能命中预期身份（期望 {:?}「{}」，实际：{:?}）",
+                        tpl_kind,
+                        name,
+                        other.map(|x| x.0)
+                    )),
+                }
+            });
+            if let Err(e) = write_res {
+                let file_msg = match restore_template_bytes(&tpl_path, &raw_before) {
+                    Ok(()) => "已恢复模板库".to_string(),
+                    Err(re) => format!("模板库恢复失败：{re}"),
+                };
+                let rb = rollback_person(&db, req.person_id, &old_kind, old_name.as_deref());
+                let rb_msg = match rb {
+                    Ok(()) => "已回滚人物标记".to_string(),
+                    Err(re) => format!("回滚失败：{re}"),
+                };
+                return Err(format!("模板库写入失败：{e}（{file_msg}；{rb_msg}）"));
+            }
+            let mut message = format!(
+                "{}「{name}」——之后{}认出（追加 {added_n} 条模板，去重/上限跳过 {skipped} 条，当前共 {total} 条）",
+                if is_owner { "已标记为本人" } else { "已标记为" },
+                if is_owner { "按本人" } else { "按名字" }
+            );
+            if capped {
+                message.push_str(&format!("；已达上限 {TEMPLATE_CAP_PER_IDENTITY} 条"));
+            }
+            Ok(MarkResult {
+                ok: true,
+                action,
+                person_id: req.person_id,
+                cluster_id: Some(req.cluster_id),
+                new_cluster_id: None,
+                new_person_id: None,
+                message,
+                name: Some(name),
+                templates_added: added_n,
+                templates_total: total as u32,
+                templates_skipped: skipped,
+                templates_capped: capped,
+            })
+        }
+        "ignore" => {
+            index.ignore_person(req.person_id)?;
+            Ok(MarkResult {
+                ok: true,
+                action,
+                person_id: req.person_id,
+                cluster_id: Some(req.cluster_id),
+                new_cluster_id: None,
+                new_person_id: None,
+                name: old_name,
+                message: "已忽略，不再提醒这个人物".into(),
+                templates_added: 0,
+                templates_total: 0,
+                templates_skipped: 0,
+                templates_capped: false,
+            })
+        }
+        "block" => {
+            index.block_person(req.person_id)?;
+            Ok(MarkResult {
+                ok: true,
+                action,
+                person_id: req.person_id,
+                cluster_id: Some(req.cluster_id),
+                new_cluster_id: None,
+                new_person_id: None,
+                name: old_name,
+                message: "已拉黑，出现时会重点提醒".into(),
+                templates_added: 0,
+                templates_total: 0,
+                templates_skipped: 0,
+                templates_capped: false,
+            })
+        }
+        "split" => {
+            let emb_id = req.embedding_id.ok_or_else(|| "拆分需要指定一条出现记录（embedding_id）".to_string())?;
+            let belongs: Option<(i64, Option<i64>)> = {
+                let conn = Connection::open_with_flags(&db, OpenFlags::SQLITE_OPEN_READ_ONLY)
+                    .map_err(|e| format!("打开识别库失败：{e}"))?;
+                conn.query_row(
+                    "SELECT person_id, cluster_id FROM embeddings WHERE id=?1",
+                    rusqlite::params![emb_id],
+                    |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Option<i64>>(1)?)),
+                )
+                .optional()
+                .map_err(|e| format!("查询出现记录失败：{e}"))?
+            };
+            let Some((emb_pid, emb_cid)) = belongs else {
+                return Err(format!("未找到出现记录（embedding_id={emb_id}）"));
+            };
+            if emb_pid != req.person_id || emb_cid != Some(req.cluster_id) {
+                return Err("该出现记录不属于选定的人物簇".into());
+            }
+            let new_cid = index.split(emb_id)?;
+            let new_pid: Option<i64> = Connection::open_with_flags(&db, OpenFlags::SQLITE_OPEN_READ_ONLY)
+                .ok()
+                .and_then(|c| {
+                    c.query_row("SELECT person_id FROM clusters WHERE id=?1", rusqlite::params![new_cid], |r| {
+                        r.get::<_, i64>(0)
+                    })
+                    .optional()
+                    .ok()
+                    .flatten()
+                });
+            Ok(MarkResult {
+                ok: true,
+                action,
+                person_id: req.person_id,
+                cluster_id: Some(req.cluster_id),
+                new_cluster_id: Some(new_cid),
+                new_person_id: new_pid,
+                name: old_name,
+                message: format!("已把最近一次出现拆分为新人物簇 #{new_cid}"),
+                templates_added: 0,
+                templates_total: 0,
+                templates_skipped: 0,
+                templates_capped: false,
+            })
+        }
+        other => Err(format!("不支持的操作：{other}（可用：name / ignore / block / split）")),
+    }
+}
+
+// ---------------------------------------------------------------- settings
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WeComSettings {
+    pub webhook_masked: String,
+    pub webhook_set: bool,
+    pub send_video: bool,
+    pub events: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WebhookSettings {
+    pub url_masked: String,
+    pub url_set: bool,
+    pub events: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NotifySettings {
+    pub channel: String,
+    pub channels: Vec<String>,
+    pub wecom_bot: WeComSettings,
+    pub webhook: WebhookSettings,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CameraSettings {
+    pub index: u32,
+    pub source: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SnapshotSettings {
+    pub keep_days: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StorageSettings {
+    pub max_total_gb: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RecordSettings {
+    pub pre_roll_seconds: u32,
+    pub max_seconds: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VisionSettings {
+    pub low_light_enabled: bool,
+    pub threshold_high: f64,
+    pub threshold_low: f64,
+    pub threshold_cluster: f64,
+    pub prompt_after_hits: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VoiceSettings {
+    pub enabled: bool,
+    pub text: String,
+    pub cooldown_seconds: u32,
+    pub volume: f64,
+    pub volume_mode: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HeartbeatSettings {
+    pub url_masked: String,
+    pub url_set: bool,
+    pub interval_minutes: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UiSettings {
+    pub onboarded: bool,
+}
+
+/// 读取 `ui.onboarded`（main config + config.local 深合并；缺省 false）。
+pub fn read_ui_onboarded(state: &AppState) -> bool {
+    let mut onb = false;
+    if let Ok(doc) = rw_core::config::read_yaml_doc(&state.config_path) {
+        onb = y_bool(doc.get("ui"), "onboarded", false);
+    }
+    let local = state.root.join(rw_core::config::LOCAL_NAME);
+    if local.is_file() {
+        if let Ok(txt) = fs::read_to_string(&local) {
+            if let Ok(v) = serde_yaml::from_str::<Value>(&txt) {
+                if let Some(b) = v.get("ui").and_then(|u| u.get("onboarded")).and_then(|b| b.as_bool()) {
+                    onb = b;
+                }
+            }
+        }
+    }
+    onb
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MaskedSettings {
+    pub root: String,
+    pub config_path: String,
+    pub config_loaded: bool,
+    pub config_error: Option<String>,
+    pub version: String,
+    pub notify: NotifySettings,
+    pub camera: CameraSettings,
+    pub snapshot: SnapshotSettings,
+    pub storage: StorageSettings,
+    pub record: RecordSettings,
+    pub vision: VisionSettings,
+    pub voice: VoiceSettings,
+    pub heartbeat: HeartbeatSettings,
+    pub ui: UiSettings,
+}
+
+/// 掩码 URL：保留 scheme://host 与键名，路径段与查询值一律替换为 ***。
+pub fn mask_url(raw: &str) -> String {
+    let t = raw.trim();
+    if t.is_empty() {
+        return String::new();
+    }
+    let (scheme, rest) = match t.find("://") {
+        Some(i) => (&t[..i], &t[i + 3..]),
+        None => ("", t),
+    };
+    let mut out = String::new();
+    if !scheme.is_empty() {
+        out.push_str(scheme);
+        out.push_str("://");
+    }
+    let before_frag = rest.split('#').next().unwrap_or(rest);
+    let (authority_and_path, query) = before_frag.split_once('?').unwrap_or((before_frag, ""));
+    let (authority, path) = authority_and_path.split_once('/').unwrap_or((authority_and_path, ""));
+    if let Some((userinfo, host)) = authority.rsplit_once('@') {
+        let masked_user = match userinfo.split_once(':') {
+            Some((u, _)) => format!("{u}:***"),
+            None => "***".to_string(),
+        };
+        out.push_str(&masked_user);
+        out.push('@');
+        out.push_str(host);
+    } else {
+        out.push_str(authority);
+    }
+    if !path.is_empty() {
+        for seg in path.split('/').filter(|s| !s.is_empty()) {
+            let _ = seg;
+            out.push_str("/***");
+        }
+    }
+    if !query.is_empty() {
+        out.push('?');
+        let masked: Vec<String> = query
+            .split('&')
+            .map(|pair| match pair.split_once('=') {
+                Some((k, _)) if !k.is_empty() => format!("{k}=***"),
+                _ => "***".to_string(),
+            })
+            .collect();
+        out.push_str(&masked.join("&"));
+    }
+    out
+}
+
+/// 摄像头源：仅脱敏 userinfo 里的密码，其余原样显示。
+pub fn mask_camera_source(raw: &str) -> String {
+    let t = raw.trim();
+    if t.is_empty() {
+        return String::new();
+    }
+    let Some(sep) = t.find("://") else {
+        return t.to_string();
+    };
+    let (scheme, rest) = t.split_at(sep + 3);
+    let authority_end = rest.find('/').unwrap_or(rest.len());
+    let (authority, tail) = rest.split_at(authority_end);
+    let host_part = match authority.rsplit_once('@') {
+        Some((userinfo, host)) => match userinfo.split_once(':') {
+            Some((u, _)) => format!("{u}:***@{host}"),
+            None => format!("***@{host}"),
+        },
+        None => authority.to_string(),
+    };
+    format!("{scheme}{host_part}{tail}")
+}
+
+fn y_val<'a>(sec: Option<&'a Value>, key: &str) -> Option<&'a Value> {
+    sec.and_then(|m| m.get(key))
+}
+
+fn y_u64(sec: Option<&Value>, key: &str, default: u64) -> u64 {
+    match y_val(sec, key) {
+        Some(Value::Number(n)) => n.as_u64().or_else(|| n.as_i64().filter(|i| *i >= 0).map(|i| i as u64)).unwrap_or(default),
+        _ => default,
+    }
+}
+
+fn y_f64(sec: Option<&Value>, key: &str, default: f64) -> f64 {
+    match y_val(sec, key) {
+        Some(Value::Number(n)) => n.as_f64().unwrap_or(default),
+        _ => default,
+    }
+}
+
+fn y_bool(sec: Option<&Value>, key: &str, default: bool) -> bool {
+    match y_val(sec, key) {
+        Some(Value::Bool(b)) => *b,
+        _ => default,
+    }
+}
+
+fn y_str<'a>(sec: Option<&'a Value>, key: &str, default: &'a str) -> &'a str {
+    match y_val(sec, key) {
+        Some(Value::String(s)) => s.as_str(),
+        _ => default,
+    }
+}
+
+pub fn get_settings_impl(state: &AppState) -> Result<MaskedSettings, String> {
+    let cfg = load_config_with_root(&state.config_path, Some(&state.root))?;
+    let channels = rw_core::config::effective_channels(&cfg.notify);
+    let webhook = cfg.notify.wecom_bot.webhook.trim().to_string();
+    let wh_url = cfg.notify.webhook.url.trim().to_string();
+    let hb_url = cfg.monitor.heartbeat_url.trim().to_string();
+    let cam_source = y_str(cfg.camera.as_ref(), "source", "").trim().to_string();
+    let cam_source = if cam_source.is_empty() || cam_source == "null" {
+        None
+    } else {
+        Some(mask_camera_source(&cam_source))
+    };
+    Ok(MaskedSettings {
+        root: state.root.to_string_lossy().replace('\\', "/"),
+        config_path: state.config_path.to_string_lossy().replace('\\', "/"),
+        config_loaded: true,
+        config_error: None,
+        version: state.version.clone(),
+        notify: NotifySettings {
+            channel: if cfg.notify.channel.trim().is_empty() { "none".into() } else { cfg.notify.channel.trim().to_string() },
+            channels,
+            wecom_bot: WeComSettings {
+                webhook_masked: rw_core::redact::redact_wecom_webhook(&webhook),
+                webhook_set: !webhook.is_empty(),
+                send_video: cfg.notify.wecom_bot.send_video,
+                events: cfg.notify.wecom_bot.events,
+            },
+            webhook: WebhookSettings {
+                url_masked: mask_url(&wh_url),
+                url_set: !wh_url.is_empty(),
+                events: cfg.notify.webhook.events,
+            },
+        },
+        camera: CameraSettings { index: y_u64(cfg.camera.as_ref(), "index", 0) as u32, source: cam_source },
+        snapshot: SnapshotSettings { keep_days: y_u64(cfg.snapshot.as_ref(), "keep_days", 30) as u32 },
+        storage: StorageSettings { max_total_gb: cfg.storage.max_total_gb },
+        record: RecordSettings {
+            pre_roll_seconds: y_u64(cfg.record.as_ref(), "pre_roll_seconds", 8) as u32,
+            max_seconds: y_u64(cfg.record.as_ref(), "max_seconds", 300) as u32,
+        },
+        vision: VisionSettings {
+            low_light_enabled: cfg.vision.low_light.enabled,
+            threshold_high: cfg.vision.thresholds.high as f64,
+            threshold_low: cfg.vision.thresholds.low as f64,
+            threshold_cluster: cfg.vision.thresholds.cluster as f64,
+            prompt_after_hits: cfg.vision.stranger.prompt_after_hits,
+        },
+        voice: VoiceSettings {
+            enabled: y_bool(cfg.voice.as_ref(), "enabled", true),
+            text: y_str(cfg.voice.as_ref(), "text", "您已进入监控区域，请注意").to_string(),
+            cooldown_seconds: y_u64(cfg.voice.as_ref(), "cooldown_seconds", 60) as u32,
+            volume: y_f64(cfg.voice.as_ref(), "volume", 1.0).clamp(0.0, 1.0),
+            volume_mode: y_str(cfg.voice.as_ref(), "volume_mode", "off").to_string(),
+        },
+        heartbeat: HeartbeatSettings {
+            url_masked: mask_url(&hb_url),
+            url_set: !hb_url.is_empty(),
+            interval_minutes: y_u64(cfg.heartbeat.as_ref(), "interval_minutes", 30) as u32,
+        },
+        ui: UiSettings { onboarded: read_ui_onboarded(state) },
+    })
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(default)]
+pub struct SettingsPatch {
+    pub notify_wecom_webhook: Option<String>,
+    pub notify_wecom_send_video: Option<bool>,
+    pub notify_wecom_events: Option<bool>,
+    pub notify_channel: Option<String>,
+    pub camera_index: Option<u32>,
+    pub camera_source: Option<String>,
+    pub snapshot_keep_days: Option<u32>,
+    pub storage_max_total_gb: Option<f64>,
+    pub record_pre_roll_seconds: Option<u32>,
+    pub record_max_seconds: Option<u32>,
+    pub vision_low_light_enabled: Option<bool>,
+    pub vision_threshold_high: Option<f64>,
+    pub vision_threshold_low: Option<f64>,
+    pub vision_threshold_cluster: Option<f64>,
+    pub vision_prompt_after_hits: Option<u32>,
+    pub voice_enabled: Option<bool>,
+    pub voice_text: Option<String>,
+    pub voice_cooldown_seconds: Option<u32>,
+    pub voice_volume: Option<f64>,
+    pub voice_volume_mode: Option<String>,
+    pub heartbeat_interval_minutes: Option<u32>,
+    pub monitor_heartbeat_url: Option<String>,
+    pub ui_onboarded: Option<bool>,
+}
+
+fn set_yaml_leaf(root: &mut Value, path: &[&str], leaf: Value) -> Result<(), String> {
+    if path.is_empty() {
+        return Err("配置键不能为空".into());
+    }
+    if !root.is_mapping() {
+        *root = Value::Mapping(serde_yaml::Mapping::new());
+    }
+    let map = root.as_mapping_mut().ok_or("配置根节点不是映射")?;
+    let key = Value::String(path[0].to_string());
+    if path.len() == 1 {
+        map.insert(key, leaf);
+        return Ok(());
+    }
+    let entry = map.entry(key).or_insert_with(|| Value::Mapping(serde_yaml::Mapping::new()));
+    set_yaml_leaf(entry, &path[1..], leaf)
+}
+
+fn is_credential_placeholder(s: &str) -> bool {
+    let t = s.trim();
+    t.is_empty() || t.contains("***")
+}
+
+fn validate_http_url(t: &str, what: &str, max_len: usize) -> Result<(), String> {
+    if t.chars().count() > max_len {
+        return Err(format!("{what}过长（最多 {max_len} 字符）"));
+    }
+    if t.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err(format!("{what}不能包含空白或控制字符"));
+    }
+    if !(t.starts_with("http://") || t.starts_with("https://")) {
+        return Err(format!("{what}需以 http:// 或 https:// 开头"));
+    }
+    Ok(())
+}
+
+fn build_patch_updates(patch: &SettingsPatch) -> Result<Vec<(Vec<&'static str>, Value)>, String> {
+    let mut out: Vec<(Vec<&'static str>, Value)> = Vec::new();
+    if let Some(v) = &patch.notify_wecom_webhook {
+        if !is_credential_placeholder(v) {
+            let t = v.trim();
+            validate_http_url(t, "企业微信 webhook", 2048)?;
+            out.push((vec!["notify", "wecom_bot", "webhook"], Value::String(t.to_string())));
+        }
+    }
+    if let Some(v) = patch.notify_wecom_send_video {
+        out.push((vec!["notify", "wecom_bot", "send_video"], Value::Bool(v)));
+    }
+    if let Some(v) = patch.notify_wecom_events {
+        out.push((vec!["notify", "wecom_bot", "events"], Value::Bool(v)));
+    }
+    if let Some(v) = &patch.notify_channel {
+        let t = v.trim().to_ascii_lowercase();
+        if !matches!(t.as_str(), "wecom_bot" | "webhook" | "wxpusher" | "serverchan" | "none") {
+            return Err(format!("不支持的推送渠道：{t}"));
+        }
+        out.push((vec!["notify", "channel"], Value::String(t)));
+    }
+    if let Some(v) = patch.camera_index {
+        if v > 64 {
+            return Err("摄像头编号需在 0–64 之间".into());
+        }
+        out.push((vec!["camera", "index"], Value::from(v)));
+    }
+    if let Some(v) = &patch.camera_source {
+        let t = v.trim();
+        if t.chars().count() > 1024 || t.chars().any(|c| c.is_control()) {
+            return Err("摄像头地址不合法（最多 1024 字符且不能含控制字符）".into());
+        }
+        let leaf = if t.is_empty() { Value::Null } else { Value::String(t.to_string()) };
+        out.push((vec!["camera", "source"], leaf));
+    }
+    if let Some(v) = patch.snapshot_keep_days {
+        if !(1..=365).contains(&v) {
+            return Err("抓拍保留天数需在 1–365 之间".into());
+        }
+        out.push((vec!["snapshot", "keep_days"], Value::from(v)));
+    }
+    if let Some(v) = patch.storage_max_total_gb {
+        if !v.is_finite() || !(1.0..=1000.0).contains(&v) {
+            return Err("容量上限需在 1–1000 GB 之间".into());
+        }
+        out.push((vec!["storage", "max_total_gb"], serde_yaml::to_value(v).map_err(|e| e.to_string())?));
+    }
+    if let Some(v) = patch.record_pre_roll_seconds {
+        if v > 30 {
+            return Err("预录秒数需在 0–30 之间".into());
+        }
+        out.push((vec!["record", "pre_roll_seconds"], Value::from(v)));
+    }
+    if let Some(v) = patch.record_max_seconds {
+        if !(10..=600).contains(&v) {
+            return Err("单段最长录像需在 10–600 秒之间".into());
+        }
+        out.push((vec!["record", "max_seconds"], Value::from(v)));
+    }
+    if let Some(v) = patch.vision_low_light_enabled {
+        out.push((vec!["vision", "low_light", "enabled"], Value::Bool(v)));
+    }
+    if let Some(v) = patch.vision_threshold_high {
+        if !v.is_finite() || !(0.01..=0.99).contains(&v) {
+            return Err("高阈值需在 0.01–0.99 之间".into());
+        }
+        out.push((vec!["vision", "thresholds", "high"], serde_yaml::to_value(v).map_err(|e| e.to_string())?));
+    }
+    if let Some(v) = patch.vision_threshold_low {
+        if !v.is_finite() || !(0.01..=0.99).contains(&v) {
+            return Err("低阈值需在 0.01–0.99 之间".into());
+        }
+        out.push((vec!["vision", "thresholds", "low"], serde_yaml::to_value(v).map_err(|e| e.to_string())?));
+    }
+    if let Some(v) = patch.vision_threshold_cluster {
+        if !v.is_finite() || !(0.01..=0.99).contains(&v) {
+            return Err("聚类阈值需在 0.01–0.99 之间".into());
+        }
+        out.push((vec!["vision", "thresholds", "cluster"], serde_yaml::to_value(v).map_err(|e| e.to_string())?));
+    }
+    if let Some(v) = patch.vision_prompt_after_hits {
+        if !(1..=20).contains(&v) {
+            return Err("陌生人提醒次数需在 1–20 之间".into());
+        }
+        out.push((vec!["vision", "stranger", "prompt_after_hits"], Value::from(v)));
+    }
+    if let Some(v) = patch.voice_enabled {
+        out.push((vec!["voice", "enabled"], Value::Bool(v)));
+    }
+    if let Some(v) = &patch.voice_text {
+        let t = v.trim();
+        let n = t.chars().count();
+        if n == 0 || n > 200 {
+            return Err("播报文案需为 1–200 个字符".into());
+        }
+        if t.chars().any(|c| c.is_control()) {
+            return Err("播报文案不能包含控制字符".into());
+        }
+        out.push((vec!["voice", "text"], Value::String(t.to_string())));
+    }
+    if let Some(v) = patch.voice_cooldown_seconds {
+        if v > 600 {
+            return Err("播报冷却需在 0–600 秒之间".into());
+        }
+        out.push((vec!["voice", "cooldown_seconds"], Value::from(v)));
+    }
+    if let Some(v) = patch.voice_volume {
+        if !v.is_finite() || !(0.0..=1.0).contains(&v) {
+            return Err("播报音量需在 0–1 之间".into());
+        }
+        out.push((vec!["voice", "volume"], serde_yaml::to_value(v).map_err(|e| e.to_string())?));
+    }
+    if let Some(v) = &patch.voice_volume_mode {
+        let t = v.trim().to_ascii_lowercase();
+        if !matches!(t.as_str(), "off" | "session" | "master") {
+            return Err("音量模式只能是 off / session / master".into());
+        }
+        out.push((vec!["voice", "volume_mode"], Value::String(t)));
+    }
+    if let Some(v) = patch.heartbeat_interval_minutes {
+        if !(1..=1440).contains(&v) {
+            return Err("心跳间隔需在 1–1440 分钟之间".into());
+        }
+        out.push((vec!["heartbeat", "interval_minutes"], Value::from(v)));
+    }
+    if let Some(v) = &patch.monitor_heartbeat_url {
+        if !is_credential_placeholder(v) {
+            let t = v.trim();
+            validate_http_url(t, "心跳 URL", 1024)?;
+            out.push((vec!["monitor", "heartbeat_url"], Value::String(t.to_string())));
+        }
+    }
+    if let Some(v) = patch.ui_onboarded {
+        out.push((vec!["ui", "onboarded"], Value::Bool(v)));
+    }
+    Ok(out)
+}
+
+/// 只把 patch 里出现且合法的键深合并进 `<root>/config.local.yaml`（最小增量），
+/// 写前做全量配置校验、写后重新加载核验；任何失败不留下改动。
+pub fn save_settings_impl(state: &AppState, patch: &SettingsPatch) -> Result<MaskedSettings, String> {
+    let updates = build_patch_updates(patch)?;
+    if updates.is_empty() {
+        return get_settings_impl(state);
+    }
+    if !state.config_path.is_file() {
+        return Err(format!("未找到主配置文件：{}", state.config_path.display()));
+    }
+    let main_doc = rw_core::config::read_yaml_doc(&state.config_path)?;
+    let local_path = state
+        .config_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+        .join(rw_core::config::LOCAL_NAME);
+    let old_local: Option<Vec<u8>> = if local_path.is_file() { fs::read(&local_path).ok() } else { None };
+    let mut new_local = if let Some(bytes) = &old_local {
+        let s = String::from_utf8_lossy(bytes).to_string();
+        if s.trim().is_empty() {
+            Value::Mapping(serde_yaml::Mapping::new())
+        } else {
+            serde_yaml::from_str::<Value>(&s).map_err(|e| format!("解析现有 config.local.yaml 失败：{e}"))?
+        }
+    } else {
+        Value::Mapping(serde_yaml::Mapping::new())
+    };
+    if new_local.is_null() {
+        new_local = Value::Mapping(serde_yaml::Mapping::new());
+    }
+    for (path, leaf) in &updates {
+        set_yaml_leaf(&mut new_local, path, leaf.clone())?;
+    }
+
+    // full candidate validation before touching disk
+    let mut cand = serde_yaml::to_value(AppConfig::default()).map_err(|e| format!("默认配置序列化失败：{e}"))?;
+    rw_core::config::merge_in_place(&mut cand, main_doc);
+    rw_core::config::merge_in_place(&mut cand, new_local.clone());
+    rw_core::config::normalize_paths_yaml(&mut cand, &state.root);
+    let parsed: AppConfig = serde_yaml::from_value(cand).map_err(|e| format!("配置校验失败：{e}"))?;
+    if parsed.vision.thresholds.low > parsed.vision.thresholds.high {
+        return Err("阈值不合法：低阈值不能大于高阈值".into());
+    }
+
+    let yaml = format!(
+        "# room-watch 本机覆盖（设置页 / CLI 维护，只包含改动过的键）\n{}",
+        serde_yaml::to_string(&new_local).map_err(|e| format!("序列化本地配置失败：{e}"))?
+    );
+    let tmp = local_path.with_extension("yaml.tmp");
+    fs::write(&tmp, &yaml).map_err(|e| format!("写入临时配置失败：{e}"))?;
+    if fs::rename(&tmp, &local_path).is_err() {
+        let _ = fs::remove_file(&tmp);
+        fs::write(&local_path, &yaml).map_err(|e| format!("写入本地配置失败：{e}"))?;
+    }
+    if let Err(e) = load_config_with_root(&state.config_path, Some(&state.root)) {
+        // restore previous local config
+        match &old_local {
+            Some(bytes) => {
+                let _ = fs::write(&local_path, bytes);
+            }
+            None => {
+                let _ = fs::remove_file(&local_path);
+            }
+        }
+        return Err(format!("配置写入后校验失败，已恢复原配置：{e}"));
+    }
+    get_settings_impl(state)
+}
+
+// ---------------------------------------------------------------- tools & control
+
+#[derive(Debug, Clone)]
+pub struct ToolOutput {
+    pub code: i32,
+    pub stdout: String,
+    pub stderr: String,
+}
+
+pub fn resolve_tool(state: &AppState, exe_name: &str) -> Option<PathBuf> {
+    let same = state.tool_dir.join(exe_name);
+    if same.is_file() {
+        return Some(same);
+    }
+    let parent = state.tool_dir.parent()?;
+    let rel = parent.join("release").join(exe_name);
+    if rel.is_file() {
+        return Some(rel);
+    }
+    None
+}
+
+pub fn run_tool(exe: &Path, args: &[String], timeout: Duration) -> Result<ToolOutput, String> {
+    // 输出写入临时文件而不是管道：Windows 下 detached 孙进程会继承父进程的管道写端，
+    // 一旦子进程退出后还持有管道，`wait_with_output()` 会永久等不到 EOF（向导卡「处理中…」根因）。
+    // 文件重定向无 EOF 语义，轮询 try_wait + 超时即可保证在有界时间内返回。
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "rw_tool_{}_{}_{}",
+        std::process::id(),
+        now_ms(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    fs::create_dir_all(&tmp_dir).map_err(|e| format!("创建临时输出目录失败：{e}"))?;
+    let out_path = tmp_dir.join("stdout.log");
+    let err_path = tmp_dir.join("stderr.log");
+    let out_file = fs::File::create(&out_path).map_err(|e| format!("创建 stdout 临时文件失败：{e}"))?;
+    let err_file = fs::File::create(&err_path).map_err(|e| format!("创建 stderr 临时文件失败：{e}"))?;
+
+    let mut cmd = Command::new(exe);
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(out_file))
+        .stderr(Stdio::from(err_file));
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    let spawn = cmd.spawn();
+    drop(cmd);
+    let read_and_cleanup = || -> (String, String) {
+        let so = fs::read(&out_path).map(|b| String::from_utf8_lossy(&b).to_string()).unwrap_or_default();
+        let se = fs::read(&err_path).map(|b| String::from_utf8_lossy(&b).to_string()).unwrap_or_default();
+        let _ = fs::remove_dir_all(&tmp_dir);
+        (so, se)
+    };
+    let mut child = match spawn {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = fs::remove_dir_all(&tmp_dir);
+            return Err(format!("无法启动 {}：{e}", exe.display()));
+        }
+    };
+    let deadline = Instant::now() + timeout;
+    let mut timed_out = false;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    timed_out = true;
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(30));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = fs::remove_dir_all(&tmp_dir);
+                return Err(format!("等待进程失败：{e}"));
+            }
+        }
+    }
+    if timed_out {
+        let _ = read_and_cleanup();
+        return Err(format!(
+            "执行 {} 超时（{} 秒）",
+            exe.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default(),
+            timeout.as_secs()
+        ));
+    }
+    let (stdout, stderr) = read_and_cleanup();
+    Ok(ToolOutput {
+        code: child.wait().map(|s| s.code().unwrap_or(-1)).unwrap_or(-1),
+        stdout,
+        stderr,
+    })
+}
+
+fn combine_output(o: &ToolOutput) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    let so = o.stdout.trim();
+    let se = o.stderr.trim();
+    if !so.is_empty() {
+        parts.push(so.to_string());
+    }
+    if !se.is_empty() {
+        parts.push(se.to_string());
+    }
+    parts.join("\n")
+}
+
+fn first_line(text: &str) -> Option<String> {
+    text.lines().map(|l| l.trim()).find(|l| !l.is_empty()).map(|l| l.to_string())
+}
+
+fn last_non_empty_line(text: &str) -> String {
+    text.lines().map(|l| l.trim()).filter(|l| !l.is_empty()).last().unwrap_or("").to_string()
+}
+
+fn truncate_chars(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        s.to_string()
+    } else {
+        let t: String = s.chars().take(max).collect();
+        format!("{t}…")
+    }
+}
+
+fn root_str(state: &AppState) -> String {
+    state.root.to_string_lossy().replace('\\', "/")
+}
+
+fn config_str(state: &AppState) -> String {
+    state.config_path.to_string_lossy().replace('\\', "/")
+}
+
+pub fn agent_start_args(root: &str, config: &str) -> Vec<String> {
+    vec!["start".into(), "--root".into(), root.into(), "--config".into(), config.into()]
+}
+
+pub fn agent_stop_args(root: &str, config: &str) -> Vec<String> {
+    vec!["stop".into(), "--root".into(), root.into(), "--config".into(), config.into()]
+}
+
+pub fn notify_test_args(config: &str, root: &str, channel: &str, send: bool) -> Vec<String> {
+    let mut args: Vec<String> = vec![
+        "--config".into(),
+        config.into(),
+        "--root".into(),
+        root.into(),
+        "notify".into(),
+        "test".into(),
+        "--channel".into(),
+        channel.into(),
+    ];
+    if send {
+        args.push("--send".into());
+    }
+    args
+}
+
+pub fn autostart_args(mode: Option<bool>) -> Vec<String> {
+    let mut args: Vec<String> = vec!["autostart".into()];
+    match mode {
+        Some(true) => args.push("--enable".into()),
+        Some(false) => args.push("--disable".into()),
+        None => args.push("--status".into()),
+    }
+    args.push("--json".into());
+    args
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ControlResult {
+    pub ok: bool,
+    pub message: String,
+    pub output: String,
+    pub error: Option<String>,
+}
+
+impl ControlResult {
+    fn err(message: String, error: Option<String>) -> Self {
+        Self { ok: false, message, output: String::new(), error }
+    }
+}
+
+pub fn start_monitor_impl(state: &AppState) -> ControlResult {
+    let Some(exe) = resolve_tool(state, "rw-agent-cli.exe") else {
+        let msg = "未找到 rw-agent-cli.exe（应与 rw-app 位于同一目录）".to_string();
+        return ControlResult::err(msg.clone(), Some(msg));
+    };
+    let args = agent_start_args(&root_str(state), &config_str(state));
+    match run_tool(&exe, &args, Duration::from_secs(15)) {
+        Ok(o) => {
+            let ok = o.code == 0;
+            let output = combine_output(&o);
+            let message = if ok {
+                first_line(&o.stdout).unwrap_or_else(|| "已请求启动监控".into())
+            } else {
+                first_line(&o.stderr)
+                    .or_else(|| first_line(&o.stdout))
+                    .unwrap_or_else(|| format!("启动失败（exit={}）", o.code))
+            };
+            ControlResult { ok, message, output, error: if ok { None } else { Some(format!("exit={}", o.code)) } }
+        }
+        Err(e) => ControlResult::err("启动监控失败".into(), Some(e)),
+    }
+}
+
+pub fn stop_monitor_impl(state: &AppState) -> ControlResult {
+    let Some(exe) = resolve_tool(state, "rw-agent-cli.exe") else {
+        let msg = "未找到 rw-agent-cli.exe（应与 rw-app 位于同一目录）".to_string();
+        return ControlResult::err(msg.clone(), Some(msg));
+    };
+    let args = agent_stop_args(&root_str(state), &config_str(state));
+    match run_tool(&exe, &args, Duration::from_secs(25)) {
+        Ok(o) => {
+            let ok = o.code == 0;
+            let output = combine_output(&o);
+            let message = if ok {
+                first_line(&o.stdout).unwrap_or_else(|| "已请求停止监控".into())
+            } else {
+                first_line(&o.stderr)
+                    .or_else(|| first_line(&o.stdout))
+                    .unwrap_or_else(|| format!("停止失败（exit={}）", o.code))
+            };
+            ControlResult { ok, message, output, error: if ok { None } else { Some(format!("exit={}", o.code)) } }
+        }
+        Err(e) => ControlResult::err("停止监控失败".into(), Some(e)),
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct NotifyTestResult {
+    pub ok: bool,
+    pub channel: String,
+    pub sent: bool,
+    pub output: String,
+    pub error: Option<String>,
+}
+
+pub fn test_notify_impl(state: &AppState, channel: &str, send: bool) -> NotifyTestResult {
+    let channel = if channel.trim().is_empty() { "wecom_bot".to_string() } else { channel.trim().to_ascii_lowercase() };
+    if channel.len() > 32 || !channel.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+        return NotifyTestResult {
+            ok: false,
+            channel,
+            sent: send,
+            output: String::new(),
+            error: Some("渠道名不合法".into()),
+        };
+    }
+    let Some(exe) = resolve_tool(state, "rw-core-cli.exe") else {
+        return NotifyTestResult {
+            ok: false,
+            channel,
+            sent: send,
+            output: String::new(),
+            error: Some("未找到 rw-core-cli.exe（应与 rw-app 位于同一目录）".into()),
+        };
+    };
+    let args = notify_test_args(&config_str(state), &root_str(state), &channel, send);
+    match run_tool(&exe, &args, Duration::from_secs(20)) {
+        Ok(o) => {
+            let ok = o.code == 0;
+            let output = combine_output(&o);
+            let error = if ok {
+                None
+            } else {
+                Some(
+                    first_line(&o.stderr)
+                        .or_else(|| first_line(&o.stdout))
+                        .unwrap_or_else(|| format!("exit={}", o.code)),
+                )
+            };
+            NotifyTestResult { ok, channel, sent: send, output, error }
+        }
+        Err(e) => NotifyTestResult { ok: false, channel, sent: send, output: String::new(), error: Some(e) },
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct AutostartResult {
+    pub ok: bool,
+    pub enabled: bool,
+    pub key: Option<String>,
+    pub value_name: Option<String>,
+    pub command: Option<String>,
+    pub message: String,
+    pub error: Option<String>,
+}
+
+pub fn parse_autostart_json(text: &str) -> Result<AutostartResult, String> {
+    let v: serde_json::Value = serde_json::from_str(text.trim()).map_err(|e| format!("开机自启输出无法解析：{e}"))?;
+    let ok = v.get("ok").and_then(|x| x.as_bool()).unwrap_or(false);
+    let action = v.get("action").and_then(|x| x.as_str()).unwrap_or("");
+    let enabled = v
+        .get("enabled")
+        .and_then(|x| x.as_bool())
+        .unwrap_or(action == "enable");
+    let message = if !ok {
+        v.get("error").and_then(|x| x.as_str()).unwrap_or("开机自启操作失败").to_string()
+    } else if action == "enable" {
+        "开机自启已开启".to_string()
+    } else if action == "disable" {
+        "开机自启已关闭".to_string()
+    } else if enabled {
+        "开机自启已开启".to_string()
+    } else {
+        "开机自启未开启".to_string()
+    };
+    Ok(AutostartResult {
+        ok,
+        enabled,
+        key: v.get("key").and_then(|x| x.as_str()).map(|s| s.to_string()),
+        value_name: v
+            .get("value_name")
+            .or_else(|| v.get("value"))
+            .and_then(|x| x.as_str())
+            .map(|s| s.to_string()),
+        command: v.get("command").and_then(|x| x.as_str()).filter(|s| !s.is_empty()).map(|s| s.to_string()),
+        message,
+        error: if ok { None } else { v.get("error").and_then(|x| x.as_str()).map(|s| s.to_string()) },
+    })
+}
+
+fn autostart_call(state: &AppState, mode: Option<bool>) -> AutostartResult {
+    let Some(exe) = resolve_tool(state, "rw-aux-cli.exe") else {
+        return AutostartResult {
+            ok: false,
+            message: "未找到 rw-aux-cli.exe（应与 rw-app 位于同一目录）".into(),
+            error: Some("未找到 rw-aux-cli.exe".into()),
+            ..Default::default()
+        };
+    };
+    let args = autostart_args(mode);
+    match run_tool(&exe, &args, Duration::from_secs(10)) {
+        Ok(o) => {
+            if o.code == 0 {
+                match parse_autostart_json(&o.stdout) {
+                    Ok(r) => r,
+                    Err(e) => AutostartResult {
+                        ok: false,
+                        message: "开机自启输出无法解析".into(),
+                        error: Some(e),
+                        ..Default::default()
+                    },
+                }
+            } else {
+                let err = first_line(&o.stderr).or_else(|| first_line(&o.stdout)).unwrap_or_else(|| format!("exit={}", o.code));
+                AutostartResult {
+                    ok: false,
+                    message: format!("开机自启操作失败：{err}"),
+                    error: Some(err),
+                    ..Default::default()
+                }
+            }
+        }
+        Err(e) => AutostartResult { ok: false, message: "开机自启操作失败".into(), error: Some(e), ..Default::default() },
+    }
+}
+
+pub fn autostart_status_impl(state: &AppState) -> AutostartResult {
+    autostart_call(state, None)
+}
+
+pub fn set_autostart_impl(state: &AppState, enable: bool) -> AutostartResult {
+    let mut r = autostart_call(state, Some(enable));
+    if r.ok {
+        r.enabled = enable;
+    }
+    r
+}
+
+// ---------------------------------------------------------------- onboarding (F2a)
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct CameraListResult {
+    pub ok: bool,
+    pub videos: Vec<String>,
+    pub audios: Vec<String>,
+    pub error: Option<String>,
+}
+
+pub fn media_list_args() -> Vec<String> {
+    vec!["probe".into(), "--list".into(), "--json".into()]
+}
+
+/// 解析 `rw-media-cli probe --list --json` 的输出：取最后一个可解析且含 `ok` 的 JSON 行
+/// （容忍 stdout 混入其它日志行）。
+pub fn parse_camera_list_output(stdout: &str) -> Result<CameraListResult, String> {
+    let mut last_err = "rw-media-cli 没有输出设备列表".to_string();
+    for line in stdout.lines().rev() {
+        let t = line.trim();
+        if t.is_empty() || !t.starts_with('{') {
+            continue;
+        }
+        let v: serde_json::Value = match serde_json::from_str(t) {
+            Ok(v) => v,
+            Err(e) => {
+                if last_err.starts_with("rw-media-cli") {
+                    last_err = format!("设备列表输出无法解析：{e}");
+                }
+                continue;
+            }
+        };
+        let Some(ok) = v.get("ok").and_then(|x| x.as_bool()) else {
+            continue;
+        };
+        let names = |key: &str| -> Vec<String> {
+            v.get(key)
+                .and_then(|x| x.as_array())
+                .map(|a| a.iter().filter_map(|n| n.as_str().map(|s| s.to_string())).collect())
+                .unwrap_or_default()
+        };
+        let error = v.get("error").and_then(|x| x.as_str()).map(|s| s.to_string());
+        return Ok(CameraListResult {
+            ok,
+            videos: if ok { names("videos") } else { Vec::new() },
+            audios: if ok { names("audios") } else { Vec::new() },
+            error: if ok { error } else { Some(error.unwrap_or_else(|| "设备枚举失败".into())) },
+        });
+    }
+    Err(last_err)
+}
+
+pub fn list_cameras_impl(state: &AppState) -> CameraListResult {
+    let Some(exe) = resolve_tool(state, "rw-media-cli.exe") else {
+        return CameraListResult {
+            ok: false,
+            videos: Vec::new(),
+            audios: Vec::new(),
+            error: Some("未找到 rw-media-cli.exe（应与 rw-app 位于同一目录）".into()),
+        };
+    };
+    match run_tool(&exe, &media_list_args(), Duration::from_secs(10)) {
+        Ok(o) => match parse_camera_list_output(&o.stdout) {
+            Ok(r) => r,
+            Err(e) => {
+                let detail = last_non_empty_line(&o.stderr);
+                let error = if detail.is_empty() {
+                    format!("{e}（exit={}）", o.code)
+                } else {
+                    format!("{e}：{}", truncate_chars(&detail, 300))
+                };
+                CameraListResult { ok: false, videos: Vec::new(), audios: Vec::new(), error: Some(error) }
+            }
+        },
+        Err(e) => CameraListResult { ok: false, videos: Vec::new(), audios: Vec::new(), error: Some(e) },
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ProbeCameraResult {
+    pub ok: bool,
+    pub image_path: Option<String>,
+    pub message: String,
+    pub error: Option<String>,
+}
+
+pub fn probe_camera_out_path(root: &Path) -> PathBuf {
+    root.join("var").join("state").join("probe_camera.jpg")
+}
+
+pub fn enroll_shot_out_path(root: &Path) -> PathBuf {
+    root.join("var").join("state").join("enroll_shot.jpg")
+}
+
+pub fn probe_camera_args(device: u32, out: &str, config: Option<&str>) -> Vec<String> {
+    let mut args: Vec<String> = vec![
+        "probe".into(),
+        "--device".into(),
+        device.to_string(),
+        "--out".into(),
+        out.to_string(),
+    ];
+    if let Some(cfg) = config.map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        args.push("--config".into());
+        args.push(cfg.to_string());
+    }
+    args
+}
+
+/// 用 rw-media-cli 抓一帧到 `out`，成功返回绝对路径（正斜杠）。
+fn capture_frame_to(state: &AppState, device: u32, out: &Path) -> Result<String, String> {
+    if device > 64 {
+        return Err("摄像头编号需在 0–64 之间".into());
+    }
+    let Some(exe) = resolve_tool(state, "rw-media-cli.exe") else {
+        return Err("未找到 rw-media-cli.exe（应与 rw-app 位于同一目录）".into());
+    };
+    if let Some(parent) = out.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("创建预览目录失败：{e}"))?;
+    }
+    let _ = fs::remove_file(out);
+    let out_str = out.to_string_lossy().replace('\\', "/");
+    let cfg = if state.config_path.is_file() { Some(config_str(state)) } else { None };
+    let args = probe_camera_args(device, &out_str, cfg.as_deref());
+    match run_tool(&exe, &args, Duration::from_secs(25)) {
+        Ok(o) => {
+            if o.code == 0 && out.is_file() {
+                let abs = fs::canonicalize(out).unwrap_or_else(|_| out.to_path_buf());
+                Ok(abs.to_string_lossy().replace('\\', "/"))
+            } else if o.code == 0 {
+                Err("rw-media-cli 未写出预览图".into())
+            } else {
+                let mut detail = last_non_empty_line(&o.stderr);
+                if detail.is_empty() {
+                    detail = last_non_empty_line(&o.stdout);
+                }
+                Err(if detail.is_empty() {
+                    format!("抓拍失败（exit={}）", o.code)
+                } else {
+                    truncate_chars(&detail, 300)
+                })
+            }
+        }
+        Err(e) => Err(e),
+    }
+}
+
+pub fn probe_camera_impl(state: &AppState, device: u32) -> ProbeCameraResult {
+    let out = probe_camera_out_path(&state.root);
+    match capture_frame_to(state, device, &out) {
+        Ok(path) => ProbeCameraResult { ok: true, image_path: Some(path), message: "画面正常".into(), error: None },
+        Err(e) => ProbeCameraResult { ok: false, image_path: None, message: "抓拍失败".into(), error: Some(e) },
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct EnrollOwnerResult {
+    pub ok: bool,
+    pub message: String,
+    pub templates_added: u32,
+    pub error: Option<String>,
+}
+
+pub fn enroll_owner_args(
+    name: &str,
+    img: &str,
+    store: &str,
+    config: &str,
+    models_dir: Option<&str>,
+) -> Vec<String> {
+    let mut args: Vec<String> = vec![
+        "enroll".into(),
+        "--name".into(),
+        name.into(),
+        "--img".into(),
+        img.into(),
+        "--kind".into(),
+        "owner".into(),
+        "--store".into(),
+        store.into(),
+        "--config".into(),
+        config.into(),
+    ];
+    if let Some(md) = models_dir.map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        args.push("--models-dir".into());
+        args.push(md.to_string());
+    }
+    args
+}
+
+/// 从 `rw-vision-cli enroll` 的标准输出里解析 `templates=N`（需同一行含 `status=ok`）。
+pub fn parse_enroll_templates(stdout: &str) -> Option<u32> {
+    for line in stdout.lines() {
+        if !line.contains("status=ok") || !line.contains("enroll") {
+            continue;
+        }
+        for tok in line.split_whitespace() {
+            if let Some(v) = tok.strip_prefix("templates=") {
+                if let Ok(n) = v.parse::<u32>() {
+                    return Some(n);
+                }
+            }
+        }
+    }
+    None
+}
+
+pub fn validate_enroll_image_path(state: &AppState, raw: &str) -> Result<PathBuf, String> {
+    let t = raw.trim();
+    if t.is_empty() {
+        return Err("请先指定照片文件（或先用摄像头拍一张）".into());
+    }
+    let p = Path::new(t);
+    let joined = if p.is_absolute() { p.to_path_buf() } else { state.root.join(p) };
+    if !joined.is_file() {
+        return Err(format!("照片文件不存在：{}", joined.display()));
+    }
+    let ext = joined
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    if !matches!(ext.as_str(), "jpg" | "jpeg" | "png") {
+        return Err("照片格式只支持 jpg / jpeg / png".into());
+    }
+    Ok(joined)
+}
+
+pub fn enroll_owner_impl(
+    state: &AppState,
+    name: &str,
+    image_path: Option<&str>,
+    use_camera: bool,
+    device: Option<u32>,
+) -> EnrollOwnerResult {
+    let fail = |message: &str, err: String| EnrollOwnerResult {
+        ok: false,
+        message: message.to_string(),
+        templates_added: 0,
+        error: Some(err),
+    };
+    let name = match validate_person_name(name) {
+        Ok(n) => n,
+        Err(e) => return fail("称呼不合法", e),
+    };
+    let img_path: PathBuf = if use_camera {
+        let out = enroll_shot_out_path(&state.root);
+        match capture_frame_to(state, device.unwrap_or(0), &out) {
+            Ok(p) => PathBuf::from(p),
+            Err(e) => return fail("抓拍失败", e),
+        }
+    } else {
+        match validate_enroll_image_path(state, image_path.unwrap_or("")) {
+            Ok(p) => p,
+            Err(e) => return fail("照片不可用", e),
+        }
+    };
+    let Some(exe) = resolve_tool(state, "rw-vision-cli.exe") else {
+        return fail("注册失败", "未找到 rw-vision-cli.exe（应与 rw-app 位于同一目录）".into());
+    };
+    let img_str = img_path.to_string_lossy().replace('\\', "/");
+    let store = state
+        .paths
+        .identity_dir()
+        .join("templates.json")
+        .to_string_lossy()
+        .replace('\\', "/");
+    let cfg = config_str(state);
+    let models_dir = {
+        let d = state.tool_dir.join("models");
+        if d.is_dir() {
+            Some(d.to_string_lossy().replace('\\', "/"))
+        } else {
+            None
+        }
+    };
+    let args = enroll_owner_args(&name, &img_str, &store, &cfg, models_dir.as_deref());
+    match run_tool(&exe, &args, Duration::from_secs(120)) {
+        Ok(o) => {
+            if o.code == 0 {
+                if let Some(n) = parse_enroll_templates(&o.stdout) {
+                    return EnrollOwnerResult {
+                        ok: true,
+                        message: format!("已注册（模板数 {n}）"),
+                        templates_added: n,
+                        error: None,
+                    };
+                }
+                return fail(
+                    "注册失败",
+                    format!(
+                        "rw-vision-cli 输出无法解析：{}",
+                        truncate_chars(&last_non_empty_line(&o.stdout), 200)
+                    ),
+                );
+            }
+            let mut detail = last_non_empty_line(&o.stderr);
+            if detail.is_empty() {
+                detail = last_non_empty_line(&o.stdout);
+            }
+            fail(
+                "注册失败",
+                if detail.is_empty() { format!("exit={}", o.code) } else { truncate_chars(&detail, 400) },
+            )
+        }
+        Err(e) => fail("注册失败", e),
+    }
+}
+
+// ---------------------------------------------------------------- tests
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_root(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("rw-app-lib-{tag}-{}-{}", std::process::id(), now_ms()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    const BASE_CONFIG: &str = "camera:\n  index: 1\n  source: 'rtsp://user:pass@192.168.1.64:554/Streaming/Channels/101'\nvision:\n  thresholds:\n    cluster: 0.5\nnotify:\n  channel: wecom_bot\n  wecom_bot:\n    webhook: 'https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=SECRETKEY123'\n    send_video: true\n    events: true\nmonitor:\n  heartbeat_url: 'https://hc-ping.com/uuid-token-xyz'\nsnapshot:\n  keep_days: 14\nrecord:\n  pre_roll_seconds: 5\n  max_seconds: 240\nvoice:\n  enabled: false\n  text: '测试播报'\n  cooldown_seconds: 30\n  volume_mode: session\nheartbeat:\n  interval_minutes: 15\n";
+
+    fn emb_blob(seed: usize) -> Vec<u8> {
+        let mut v = [0f32; EMBED_DIM];
+        v[seed % EMBED_DIM] = 1.0;
+        let mut b = Vec::with_capacity(EMBED_DIM * 4);
+        for x in v.iter() {
+            b.extend_from_slice(&x.to_le_bytes());
+        }
+        b
+    }
+
+    fn fixture(tag: &str) -> PathBuf {
+        let root = temp_root(tag);
+        fs::write(root.join("config.yaml"), BASE_CONFIG).unwrap();
+        fs::create_dir_all(root.join("var/db")).unwrap();
+        fs::create_dir_all(root.join("data/identity/faces")).unwrap();
+        let face = root.join("data/identity/faces/s1.jpg");
+        fs::write(&face, b"jpg").unwrap();
+        let face_str = face.to_string_lossy().replace('\\', "/");
+        let conn = Connection::open(root.join("var/db/vision.db")).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE persons(id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL, name TEXT, created_at INTEGER NOT NULL);
+             CREATE TABLE clusters(id INTEGER PRIMARY KEY AUTOINCREMENT, person_id INTEGER NOT NULL, centroid BLOB NOT NULL,
+               best_face_path TEXT, best_quality REAL NOT NULL DEFAULT 0, first_seen INTEGER NOT NULL, last_seen INTEGER NOT NULL,
+               hits INTEGER NOT NULL DEFAULT 0, last_hit_at INTEGER, prompted_at INTEGER);
+             CREATE TABLE cluster_reps(cluster_id INTEGER NOT NULL, idx INTEGER NOT NULL, vec BLOB NOT NULL, quality REAL NOT NULL, PRIMARY KEY(cluster_id, idx));
+             CREATE TABLE embeddings(id INTEGER PRIMARY KEY AUTOINCREMENT, person_id INTEGER NOT NULL, cluster_id INTEGER, vec BLOB NOT NULL,
+               source TEXT, quality REAL NOT NULL DEFAULT 0, face_path TEXT, created_at INTEGER NOT NULL);",
+        )
+        .unwrap();
+        conn.execute_batch(
+            "INSERT INTO persons(id,kind,name,created_at) VALUES(1,'stranger',NULL,1000),(2,'known','小李',1000),(3,'stranger',NULL,1000);",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO clusters(id,person_id,centroid,best_face_path,best_quality,first_seen,last_seen,hits,last_hit_at,prompted_at) \
+             VALUES(1,1,?,?,0.82,1000,5000,3,5000,5000)",
+            rusqlite::params![emb_blob(0), face_str],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO clusters(id,person_id,centroid,best_face_path,best_quality,first_seen,last_seen,hits,last_hit_at,prompted_at) \
+             VALUES(2,2,?,NULL,0.9,900,4000,12,4000,NULL)",
+            rusqlite::params![emb_blob(2)],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO clusters(id,person_id,centroid,best_face_path,best_quality,first_seen,last_seen,hits,last_hit_at,prompted_at) \
+             VALUES(3,3,?,NULL,0.6,2000,3000,1,3000,NULL)",
+            rusqlite::params![emb_blob(3)],
+        )
+        .unwrap();
+        // cluster 1: two reps + two embeddings (so split works on the second one)
+        conn.execute("INSERT INTO cluster_reps VALUES(1,0,?,0.8)", rusqlite::params![emb_blob(0)]).unwrap();
+        conn.execute("INSERT INTO cluster_reps VALUES(1,1,?,0.7)", rusqlite::params![emb_blob(1)]).unwrap();
+        conn.execute(
+            "INSERT INTO embeddings(id,person_id,cluster_id,vec,source,quality,face_path,created_at) VALUES(1,1,1,?,'cam',0.8,?,1000),(2,1,1,?,'cam',0.7,?,2000)",
+            rusqlite::params![emb_blob(0), face_str, emb_blob(1), face_str],
+        )
+        .unwrap();
+        root
+    }
+
+    fn cleanup(root: &PathBuf) {
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn validate_person_name_trims_and_rejects_bad_input() {
+        assert_eq!(validate_person_name("  小李  ").unwrap(), "小李");
+        assert!(validate_person_name("").is_err());
+        assert!(validate_person_name("   ").is_err());
+        assert!(validate_person_name(&"长".repeat(33)).is_err());
+        assert_eq!(validate_person_name(&"a".repeat(32)).unwrap().len(), 32);
+        assert!(validate_person_name("坏\n名字").is_err());
+        assert!(validate_person_name("tab\tname").is_err());
+    }
+
+    #[test]
+    fn list_people_lists_cards_sorted_and_masks_paths() {
+        let root = fixture("list");
+        let st = AppState::new(root.clone());
+        let p = list_people_impl(&st);
+        assert!(p.available, "{:?}", p.error);
+        assert!(!p.owner.registered);
+        assert_eq!(p.people.len(), 3);
+        // kind priority: known before stranger; stranger order by last_seen desc
+        assert_eq!(p.people[0].kind, "known");
+        assert_eq!(p.people[0].name.as_deref(), Some("小李"));
+        assert_eq!(p.people[1].person_id, 1);
+        assert_eq!(p.people[2].person_id, 3);
+        let c1 = &p.people[1];
+        assert_eq!(c1.hits, 3);
+        assert_eq!(c1.embeddings_count, 2);
+        assert_eq!(c1.recent_embedding_id, Some(2));
+        assert!(c1.best_face_path.as_deref().unwrap().ends_with("data/identity/faces/s1.jpg"));
+        cleanup(&root);
+    }
+
+    #[test]
+    fn list_people_reads_owner_from_templates() {
+        let root = fixture("owner");
+        let st = AppState::new(root.clone());
+        let file = TemplateFile {
+            templates: vec![
+                TemplateEntry { name: "Alec".into(), kind: "owner".into(), variant: "base".into(), emb: vec![1.0; EMBED_DIM] },
+                TemplateEntry { name: "Alec".into(), kind: "owner".into(), variant: "gamma_0.75".into(), emb: vec![1.0; EMBED_DIM] },
+            ],
+        };
+        save_template_file(&root.join("data/identity/templates.json"), &file).unwrap();
+        let p = list_people_impl(&st);
+        assert!(p.owner.registered);
+        assert_eq!(p.owner.name.as_deref(), Some("Alec"));
+        assert_eq!(p.owner.templates_count, 2);
+        cleanup(&root);
+    }
+
+    #[test]
+    fn mark_person_name_updates_db_writes_templates_and_matches() {
+        let root = fixture("markname");
+        let st = AppState::new(root.clone());
+        let res = mark_person_impl(
+            &st,
+            &MarkPersonReq { person_id: 1, cluster_id: 1, action: "name".into(), name: Some("  小王 ".into()), kind: Some("family".into()), embedding_id: None },
+        )
+        .unwrap();
+        assert!(res.ok);
+        assert_eq!(res.name.as_deref(), Some("小王"));
+        assert_eq!(res.templates_added, 2);
+
+        let conn = Connection::open(root.join("var/db/vision.db")).unwrap();
+        let (kind, name): (String, Option<String>) = conn
+            .query_row("SELECT kind, name FROM persons WHERE id=1", [], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap();
+        assert_eq!(kind, "known");
+        assert_eq!(name.as_deref(), Some("小王"));
+        drop(conn);
+
+        let file = load_template_file(&root.join("data/identity/templates.json")).unwrap();
+        assert_eq!(file.templates.len(), 2);
+        assert!(file.templates.iter().all(|t| t.name == "小王" && t.kind == "known"));
+        let store = template_store_from_file(&file).unwrap();
+        let (n, k, s) = store.best_match(&emb_blob_to_embedding(&emb_blob(0))).unwrap();
+        assert_eq!(n, "小王");
+        assert_eq!(k, PersonKind::Known);
+        assert!(s > 0.99, "similarity {s}");
+
+        let p = list_people_impl(&st);
+        let card = p.people.iter().find(|c| c.person_id == 1).unwrap();
+        assert_eq!(card.kind, "known");
+        assert_eq!(card.templates_count, 2);
+        cleanup(&root);
+    }
+
+    #[test]
+    fn mark_person_name_falls_back_to_centroid_when_no_reps() {
+        let root = fixture("centroid");
+        let st = AppState::new(root.clone());
+        let conn = Connection::open(root.join("var/db/vision.db")).unwrap();
+        conn.execute("DELETE FROM cluster_reps WHERE cluster_id=3", []).unwrap();
+        drop(conn);
+        let res = mark_person_impl(
+            &st,
+            &MarkPersonReq { person_id: 3, cluster_id: 3, action: "name".into(), name: Some("访客甲".into()), kind: Some("guest".into()), embedding_id: None },
+        )
+        .unwrap();
+        assert_eq!(res.templates_added, 1);
+        let file = load_template_file(&root.join("data/identity/templates.json")).unwrap();
+        assert_eq!(file.templates.len(), 1);
+        assert!(file.templates[0].variant.starts_with("mark_"), "{}", file.templates[0].variant);
+        cleanup(&root);
+    }
+
+    #[test]
+    fn mark_owner_twice_dedups_and_keeps_entries() {
+        let root = fixture("ownertwice");
+        let st = AppState::new(root.clone());
+        let tpl_path = root.join("data/identity/templates.json");
+        let owner_emb = emb_blob_to_embedding(&emb_blob(20));
+        save_template_file(
+            &tpl_path,
+            &TemplateFile {
+                templates: vec![TemplateEntry {
+                    name: "Alec".into(),
+                    kind: "owner".into(),
+                    variant: "base".into(),
+                    emb: owner_emb.0.to_vec(),
+                }],
+            },
+        )
+        .unwrap();
+        let req = MarkPersonReq { person_id: 1, cluster_id: 1, action: "name".into(), name: None, kind: Some("owner".into()), embedding_id: None };
+        let r1 = mark_person_impl(&st, &req).unwrap();
+        assert_eq!(r1.templates_added, 2);
+        assert_eq!(r1.templates_total, 3, "旧 owner 条目 + 2 条新模板");
+        assert_eq!(r1.templates_skipped, 0);
+        assert!(!r1.templates_capped);
+        assert!(r1.message.contains("追加 2 条") && r1.message.contains("当前共 3 条"), "{}", r1.message);
+        let after_first = fs::read(&tpl_path).unwrap();
+        // 同一簇再标一次 owner：余弦去重，0 条追加，成功返回，文件不变
+        let r2 = mark_person_impl(&st, &req).unwrap();
+        assert!(r2.ok);
+        assert_eq!(r2.templates_added, 0);
+        assert_eq!(r2.templates_skipped, 2);
+        assert_eq!(r2.templates_total, 3);
+        assert_eq!(r2.name.as_deref(), Some("Alec"));
+        assert_eq!(fs::read(&tpl_path).unwrap(), after_first, "去重后模板文件不得变化");
+        cleanup(&root);
+    }
+
+    #[test]
+    fn mark_known_appends_new_rep_on_second_mark() {
+        let root = fixture("knownrep");
+        let st = AppState::new(root.clone());
+        let req = MarkPersonReq { person_id: 1, cluster_id: 1, action: "name".into(), name: Some("小王".into()), kind: Some("guest".into()), embedding_id: None };
+        let r1 = mark_person_impl(&st, &req).unwrap();
+        assert_eq!(r1.templates_added, 2);
+        // 簇内新增一个更清晰的代表向量（idx 2）
+        let conn = Connection::open(root.join("var/db/vision.db")).unwrap();
+        conn.execute("INSERT INTO cluster_reps VALUES(1,2,?,0.95)", rusqlite::params![emb_blob(7)]).unwrap();
+        drop(conn);
+        let r2 = mark_person_impl(&st, &req).unwrap();
+        assert_eq!(r2.templates_added, 1, "只追加新向量");
+        assert_eq!(r2.templates_skipped, 2, "已有两条被去重跳过");
+        assert_eq!(r2.templates_total, 3);
+        let file = load_template_file(&root.join("data/identity/templates.json")).unwrap();
+        assert_eq!(file.templates.len(), 3);
+        assert!(file.templates.iter().all(|t| t.name == "小王" && t.kind == "known"));
+        let variants: std::collections::HashSet<&str> = file.templates.iter().map(|t| t.variant.as_str()).collect();
+        assert_eq!(variants.len(), 3, "variant 必须唯一: {variants:?}");
+        cleanup(&root);
+    }
+
+    #[test]
+    fn mark_respects_template_cap_per_identity() {
+        let root = fixture("tplcap");
+        let st = AppState::new(root.clone());
+        let tpl_path = root.join("data/identity/templates.json");
+        // 该身份已有 24 条（上限），向量都与簇代表正交
+        let mut templates: Vec<TemplateEntry> = (0..TEMPLATE_CAP_PER_IDENTITY)
+            .map(|i| TemplateEntry {
+                name: "小王".into(),
+                kind: "known".into(),
+                variant: format!("enroll_{i}"),
+                emb: emb_blob_to_embedding(&emb_blob(100 + i)).0.to_vec(),
+            })
+            .collect();
+        templates.push(TemplateEntry { name: "别人".into(), kind: "known".into(), variant: "base".into(), emb: emb_blob_to_embedding(&emb_blob(300)).0.to_vec() });
+        save_template_file(&tpl_path, &TemplateFile { templates }).unwrap();
+        let before = fs::read(&tpl_path).unwrap();
+        let res = mark_person_impl(
+            &st,
+            &MarkPersonReq { person_id: 1, cluster_id: 1, action: "name".into(), name: Some("小王".into()), kind: Some("family".into()), embedding_id: None },
+        )
+        .unwrap();
+        assert!(res.ok, "达上限也要成功返回");
+        assert_eq!(res.templates_added, 0);
+        assert_eq!(res.templates_skipped, 2);
+        assert_eq!(res.templates_total, TEMPLATE_CAP_PER_IDENTITY as u32);
+        assert!(res.templates_capped);
+        assert!(res.message.contains("已达上限"), "{}", res.message);
+        assert_eq!(fs::read(&tpl_path).unwrap(), before, "达上限不得改动模板文件");
+        // 上限内仍可继续追加：腾出 1 个位置 → 追加 1 条，第 2 条因达上限跳过
+        let mut file = load_template_file(&tpl_path).unwrap();
+        file.templates.retain(|t| !(t.name == "小王" && t.variant == "enroll_2"));
+        save_template_file(&tpl_path, &file).unwrap();
+        let res2 = mark_person_impl(
+            &st,
+            &MarkPersonReq { person_id: 1, cluster_id: 1, action: "name".into(), name: Some("小王".into()), kind: Some("family".into()), embedding_id: None },
+        )
+        .unwrap();
+        assert_eq!(res2.templates_added, 1);
+        assert_eq!(res2.templates_skipped, 1);
+        assert_eq!(res2.templates_total, TEMPLATE_CAP_PER_IDENTITY as u32);
+        assert!(res2.templates_capped, "加满后应标记 cap");
+        cleanup(&root);
+    }
+
+    #[test]
+    fn mark_rollback_restores_templates_bytes_and_persons() {
+        // 回读校验失败 → 模板文件字节与 persons 行都必须恢复原状
+        let root = fixture("rollback_verify");
+        let st = AppState::new(root.clone());
+        let tpl_path = root.join("data/identity/templates.json");
+        // 已有 owner 模板，其向量与簇代表完全相同：标为 known 时 best_match 命中的是 owner → 校验失败
+        let dup = emb_blob_to_embedding(&emb_blob(0));
+        save_template_file(
+            &tpl_path,
+            &TemplateFile {
+                templates: vec![TemplateEntry { name: "Alec".into(), kind: "owner".into(), variant: "base".into(), emb: dup.0.to_vec() }],
+            },
+        )
+        .unwrap();
+        let before = fs::read(&tpl_path).unwrap();
+        let err = mark_person_impl(
+            &st,
+            &MarkPersonReq { person_id: 1, cluster_id: 1, action: "name".into(), name: Some("小王".into()), kind: Some("guest".into()), embedding_id: None },
+        )
+        .unwrap_err();
+        assert!(err.contains("未能命中预期身份"), "{err}");
+        assert_eq!(fs::read(&tpl_path).unwrap(), before, "模板文件必须字节级恢复");
+        let conn = Connection::open(root.join("var/db/vision.db")).unwrap();
+        let (kind, name): (String, Option<String>) = conn
+            .query_row("SELECT kind, name FROM persons WHERE id=1", [], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap();
+        assert_eq!(kind, "stranger");
+        assert!(name.is_none());
+        cleanup(&root);
+    }
+
+    #[test]
+    fn collect_cluster_embeddings_sorts_by_quality_desc() {
+        let root = fixture("qsort");
+        let conn = Connection::open(root.join("var/db/vision.db")).unwrap();
+        // 质量与 idx 顺序相反：idx0 差、idx1 好
+        conn.execute("UPDATE cluster_reps SET quality=0.2 WHERE cluster_id=1 AND idx=0", []).unwrap();
+        conn.execute("UPDATE cluster_reps SET quality=0.9 WHERE cluster_id=1 AND idx=1", []).unwrap();
+        let reps = collect_cluster_embeddings(&conn, 1).unwrap();
+        assert_eq!(reps.len(), 2);
+        assert!((reps[0].1 - 0.9).abs() < 1e-6, "最高质量的代表向量必须排第一: {:?}", reps.iter().map(|r| r.1).collect::<Vec<_>>());
+        assert!((reps[1].1 - 0.2).abs() < 1e-6);
+        assert_eq!(reps[0].0.cosine(&emb_blob_to_embedding(&emb_blob(1))), 1.0, "第一条应是 idx=1 的向量");
+        drop(conn);
+        cleanup(&root);
+    }
+
+    #[test]
+    fn mark_person_ignore_and_block_update_kind_idempotently() {
+        let root = fixture("ignoreblock");
+        let st = AppState::new(root.clone());
+        let r1 = mark_person_impl(&st, &MarkPersonReq { person_id: 1, cluster_id: 1, action: "ignore".into(), ..Default::default() }).unwrap();
+        assert!(r1.ok);
+        let r2 = mark_person_impl(&st, &MarkPersonReq { person_id: 1, cluster_id: 1, action: "ignore".into(), ..Default::default() }).unwrap();
+        assert!(r2.ok, "ignore must be idempotent");
+        let conn = Connection::open(root.join("var/db/vision.db")).unwrap();
+        let kind: String = conn.query_row("SELECT kind FROM persons WHERE id=1", [], |r| r.get(0)).unwrap();
+        assert_eq!(kind, "ignored");
+        let r3 = mark_person_impl(&st, &MarkPersonReq { person_id: 1, cluster_id: 1, action: "block".into(), ..Default::default() }).unwrap();
+        assert!(r3.ok);
+        let kind: String = conn.query_row("SELECT kind FROM persons WHERE id=1", [], |r| r.get(0)).unwrap();
+        assert_eq!(kind, "blocked");
+        cleanup(&root);
+    }
+
+    #[test]
+    fn mark_person_split_moves_embedding_to_new_cluster() {
+        let root = fixture("split");
+        let st = AppState::new(root.clone());
+        let res = mark_person_impl(
+            &st,
+            &MarkPersonReq { person_id: 1, cluster_id: 1, action: "split".into(), embedding_id: Some(2), ..Default::default() },
+        )
+        .unwrap();
+        let new_cid = res.new_cluster_id.unwrap();
+        let new_pid = res.new_person_id.unwrap();
+        assert_eq!(res.cluster_id, Some(1));
+        let conn = Connection::open(root.join("var/db/vision.db")).unwrap();
+        let cid: i64 = conn.query_row("SELECT cluster_id FROM embeddings WHERE id=2", [], |r| r.get(0)).unwrap();
+        assert_eq!(cid, new_cid);
+        let kind: String = conn.query_row("SELECT kind FROM persons WHERE id=?", rusqlite::params![new_pid], |r| r.get(0)).unwrap();
+        assert_eq!(kind, "stranger");
+        let hits: i64 = conn.query_row("SELECT hits FROM clusters WHERE id=?", rusqlite::params![new_cid], |r| r.get(0)).unwrap();
+        assert_eq!(hits, 1);
+        // old cluster keeps the remaining rep and one embedding
+        let remaining: i64 = conn.query_row("SELECT COUNT(*) FROM embeddings WHERE cluster_id=1", [], |r| r.get(0)).unwrap();
+        assert_eq!(remaining, 1);
+        // splitting a foreign embedding must fail cleanly
+        let bad = mark_person_impl(
+            &st,
+            &MarkPersonReq { person_id: 1, cluster_id: 1, action: "split".into(), embedding_id: Some(999), ..Default::default() },
+        );
+        assert!(bad.is_err());
+        cleanup(&root);
+    }
+
+    #[test]
+    fn mark_person_rejects_bad_targets_and_actions() {
+        let root = fixture("bad");
+        let st = AppState::new(root.clone());
+        assert!(mark_person_impl(&st, &MarkPersonReq { person_id: 99, cluster_id: 1, action: "ignore".into(), ..Default::default() }).is_err());
+        assert!(mark_person_impl(&st, &MarkPersonReq { person_id: 1, cluster_id: 2, action: "ignore".into(), ..Default::default() }).is_err());
+        assert!(mark_person_impl(&st, &MarkPersonReq { person_id: 1, cluster_id: 1, action: "explode".into(), ..Default::default() }).is_err());
+        assert!(mark_person_impl(&st, &MarkPersonReq { person_id: 1, cluster_id: 1, action: "name".into(), name: Some("".into()), ..Default::default() }).is_err());
+        assert!(mark_person_impl(&st, &MarkPersonReq { person_id: 1, cluster_id: 1, action: "name".into(), name: Some("好".into()), kind: Some("alien".into()), ..Default::default() }).is_err());
+        cleanup(&root);
+    }
+
+    #[test]
+    fn mark_person_rolls_back_when_template_write_fails() {
+        let root = fixture("rollback");
+        // identity.store points into a path whose parent is a regular file -> save fails
+        let cfg = format!("{BASE_CONFIG}identity:\n  store: 'data/identity/blocked/templates.json'\n");
+        fs::write(root.join("config.yaml"), cfg).unwrap();
+        fs::write(root.join("data/identity/blocked"), b"not a dir").unwrap();
+        let st = AppState::new(root.clone());
+        let err = mark_person_impl(
+            &st,
+            &MarkPersonReq { person_id: 1, cluster_id: 1, action: "name".into(), name: Some("小王".into()), kind: Some("guest".into()), embedding_id: None },
+        )
+        .unwrap_err();
+        assert!(err.contains("回滚"), "{err}");
+        let conn = Connection::open(root.join("var/db/vision.db")).unwrap();
+        let (kind, name): (String, Option<String>) = conn
+            .query_row("SELECT kind, name FROM persons WHERE id=1", [], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap();
+        assert_eq!(kind, "stranger", "mark must be rolled back");
+        assert!(name.is_none());
+        cleanup(&root);
+    }
+
+    #[test]
+    fn mark_person_owner_appends_owner_templates_and_keeps_existing() {
+        let root = fixture("markowner");
+        let st = AppState::new(root.clone());
+        let tpl_path = root.join("data/identity/templates.json");
+        let owner_emb = emb_blob_to_embedding(&emb_blob(20));
+        save_template_file(
+            &tpl_path,
+            &TemplateFile {
+                templates: vec![TemplateEntry {
+                    name: "Alec".into(),
+                    kind: "owner".into(),
+                    variant: "base".into(),
+                    emb: owner_emb.0.to_vec(),
+                }],
+            },
+        )
+        .unwrap();
+        let res = mark_person_impl(
+            &st,
+            &MarkPersonReq { person_id: 1, cluster_id: 1, action: "name".into(), name: None, kind: Some("owner".into()), embedding_id: None },
+        )
+        .unwrap();
+        assert!(res.ok);
+        assert_eq!(res.templates_added, 2);
+        assert_eq!(res.name.as_deref(), Some("Alec"), "owner 称呼沿用现有 owner 模板名");
+        let saved = load_template_file(&tpl_path).unwrap();
+        assert_eq!(saved.templates.len(), 3, "原 owner 模板必须保留（追加而非覆盖）");
+        assert_eq!(saved.templates.iter().filter(|t| t.kind == "owner" && t.name == "Alec").count(), 3);
+        let conn = Connection::open(root.join("var/db/vision.db")).unwrap();
+        let (kind, name): (String, Option<String>) = conn
+            .query_row("SELECT kind, name FROM persons WHERE id=1", [], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap();
+        assert_eq!(kind, "owner");
+        assert_eq!(name.as_deref(), Some("Alec"));
+        drop(conn);
+        let store = template_store_from_file(&saved).unwrap();
+        let (n, k, s) = store.best_match(&emb_blob_to_embedding(&emb_blob(0))).unwrap();
+        assert_eq!(n, "Alec");
+        assert_eq!(k, PersonKind::Owner);
+        assert!(s > 0.99, "sim {s}");
+        cleanup(&root);
+    }
+
+    #[test]
+    fn mark_known_appends_without_deleting_and_dedups() {
+        let root = fixture("knownappend");
+        let st = AppState::new(root.clone());
+        let tpl_path = root.join("data/identity/templates.json");
+        let old = emb_blob_to_embedding(&emb_blob(21));
+        save_template_file(
+            &tpl_path,
+            &TemplateFile {
+                templates: vec![TemplateEntry {
+                    name: "小王".into(),
+                    kind: "known".into(),
+                    variant: "base".into(),
+                    emb: old.0.to_vec(),
+                }],
+            },
+        )
+        .unwrap();
+        let res = mark_person_impl(
+            &st,
+            &MarkPersonReq { person_id: 1, cluster_id: 1, action: "name".into(), name: Some("小王".into()), kind: Some("family".into()), embedding_id: None },
+        )
+        .unwrap();
+        assert_eq!(res.templates_added, 2);
+        let saved = load_template_file(&tpl_path).unwrap();
+        assert_eq!(saved.templates.len(), 3, "同名旧模板不得被删除");
+        assert!(saved.templates.iter().any(|t| t.name == "小王" && t.variant == "base"), "原始条目保留");
+        // 同一簇再次标记：已有向量被余弦去重跳过，不再重复追加
+        let res2 = mark_person_impl(
+            &st,
+            &MarkPersonReq { person_id: 1, cluster_id: 1, action: "name".into(), name: Some("小王".into()), kind: Some("guest".into()), embedding_id: None },
+        )
+        .unwrap();
+        assert!(res2.ok, "去重后无可追加也必须成功返回");
+        assert_eq!(res2.templates_added, 0, "重复标记不得重复追加");
+        let saved2 = load_template_file(&tpl_path).unwrap();
+        assert_eq!(saved2.templates.len(), 3, "模板总数不变");
+        cleanup(&root);
+    }
+
+    #[test]
+    fn get_settings_masks_credentials_and_reads_passthrough_sections() {
+        let root = fixture("getsettings");
+        let st = AppState::new(root.clone());
+        let s = get_settings_impl(&st).unwrap();
+        assert!(s.config_loaded);
+        assert_eq!(s.notify.channel, "wecom_bot");
+        assert_eq!(s.notify.channels, vec!["wecom_bot".to_string()]);
+        assert!(s.notify.wecom_bot.webhook_set);
+        assert!(s.notify.wecom_bot.webhook_masked.contains("key=***"), "{}", s.notify.wecom_bot.webhook_masked);
+        assert!(!s.notify.wecom_bot.webhook_masked.contains("SECRETKEY123"));
+        assert!(s.heartbeat.url_set);
+        assert!(!s.heartbeat.url_masked.contains("uuid-token-xyz"), "{}", s.heartbeat.url_masked);
+        assert_eq!(s.heartbeat.url_masked, "https://hc-ping.com/***");
+        assert_eq!(s.heartbeat.interval_minutes, 15);
+        let cam = s.camera.source.unwrap();
+        assert!(cam.contains("user:***@192.168.1.64"), "{cam}");
+        assert!(!cam.contains("pass"));
+        assert_eq!(s.snapshot.keep_days, 14);
+        assert_eq!(s.record.pre_roll_seconds, 5);
+        assert_eq!(s.record.max_seconds, 240);
+        assert_eq!(s.voice.text, "测试播报");
+        assert_eq!(s.voice.volume_mode, "session");
+        assert!(!s.voice.enabled);
+        assert!((s.storage.max_total_gb - 20.0).abs() < 1e-6);
+        cleanup(&root);
+    }
+
+    #[test]
+    fn mask_url_helpers_hide_tokens() {
+        assert_eq!(mask_url("https://hc-ping.com/uuid-123/fail"), "https://hc-ping.com/***/***");
+        assert_eq!(mask_url("https://example.com/ping?token=abc&x=1"), "https://example.com/***?token=***&x=***");
+        assert_eq!(mask_url("https://example.com"), "https://example.com");
+        assert_eq!(mask_url(""), "");
+        assert_eq!(mask_camera_source("rtsp://user:pass@192.168.1.64:554/Streaming/Channels/101"), "rtsp://user:***@192.168.1.64:554/Streaming/Channels/101");
+        assert_eq!(mask_camera_source("device:0"), "device:0");
+        assert_eq!(mask_camera_source(""), "");
+    }
+
+    #[test]
+    fn save_settings_minimal_increment_and_masked_values_do_not_overwrite() {
+        let root = fixture("save");
+        let main_before = fs::read_to_string(root.join("config.yaml")).unwrap();
+        fs::write(
+            root.join("config.local.yaml"),
+            "# keep me\ncamera:\n  width: 1280\n  height: 720\nnotify:\n  wecom_bot:\n    webhook: 'https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=REALKEY0001'\n",
+        )
+        .unwrap();
+        let st = AppState::new(root.clone());
+        let patch = SettingsPatch {
+            notify_wecom_webhook: Some("https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=***".into()),
+            snapshot_keep_days: Some(20),
+            vision_threshold_high: Some(0.55),
+            voice_volume_mode: Some("off".into()),
+            ..Default::default()
+        };
+        let after = save_settings_impl(&st, &patch).unwrap();
+        assert_eq!(after.snapshot.keep_days, 20);
+        assert!((after.vision.threshold_high - 0.55).abs() < 1e-4);
+        assert_eq!(after.voice.volume_mode, "off");
+        // real credential preserved
+        let local_text = fs::read_to_string(root.join("config.local.yaml")).unwrap();
+        assert!(local_text.contains("REALKEY0001"), "masked input must not overwrite: {local_text}");
+        assert!(!local_text.contains("key=***"), "masked value must not be written");
+        let doc = serde_yaml::from_str::<Value>(&local_text).unwrap();
+        assert_eq!(doc["camera"]["width"].as_i64(), Some(1280), "unrelated local keys kept");
+        assert_eq!(doc["camera"]["height"].as_i64(), Some(720));
+        assert_eq!(doc["snapshot"]["keep_days"].as_i64(), Some(20));
+        assert!(doc["vision"]["thresholds"]["high"].as_f64().unwrap() > 0.54);
+        assert!(doc.get("storage").is_none(), "untouched keys not added");
+        assert_eq!(fs::read_to_string(root.join("config.yaml")).unwrap(), main_before, "main config untouched");
+        cleanup(&root);
+    }
+
+    #[test]
+    fn save_settings_rejects_invalid_patch_without_writing() {
+        let root = fixture("badpatch");
+        let st = AppState::new(root.clone());
+        let local = root.join("config.local.yaml");
+        let bad_patches = vec![
+            SettingsPatch { snapshot_keep_days: Some(0), ..Default::default() },
+            SettingsPatch { snapshot_keep_days: Some(366), ..Default::default() },
+            SettingsPatch { storage_max_total_gb: Some(0.5), ..Default::default() },
+            SettingsPatch { record_pre_roll_seconds: Some(31), ..Default::default() },
+            SettingsPatch { record_max_seconds: Some(9), ..Default::default() },
+            SettingsPatch { vision_threshold_high: Some(1.0), ..Default::default() },
+            SettingsPatch { vision_threshold_low: Some(0.0), ..Default::default() },
+            SettingsPatch { vision_threshold_cluster: Some(2.0), ..Default::default() },
+            SettingsPatch { vision_prompt_after_hits: Some(0), ..Default::default() },
+            SettingsPatch { vision_prompt_after_hits: Some(21), ..Default::default() },
+            SettingsPatch { voice_cooldown_seconds: Some(601), ..Default::default() },
+            SettingsPatch { voice_volume: Some(1.5), ..Default::default() },
+            SettingsPatch { voice_volume: Some(-0.01), ..Default::default() },
+            SettingsPatch { voice_volume: Some(f64::NAN), ..Default::default() },
+            SettingsPatch { voice_volume_mode: Some("loud".into()), ..Default::default() },
+            SettingsPatch { voice_text: Some("".into()), ..Default::default() },
+            SettingsPatch { heartbeat_interval_minutes: Some(0), ..Default::default() },
+            SettingsPatch { notify_channel: Some("sms".into()), ..Default::default() },
+            SettingsPatch { camera_index: Some(65), ..Default::default() },
+            SettingsPatch { notify_wecom_webhook: Some("ftp://bad".into()), ..Default::default() },
+            // low > high against existing config (default high 0.42)
+            SettingsPatch { vision_threshold_low: Some(0.6), ..Default::default() },
+        ];
+        for (i, p) in bad_patches.iter().enumerate() {
+            assert!(save_settings_impl(&st, p).is_err(), "patch #{i} should be rejected");
+        }
+        assert!(!local.exists(), "invalid patches must not write config.local.yaml");
+        cleanup(&root);
+    }
+
+    #[test]
+    fn save_settings_valid_then_reload_roundtrip() {
+        let root = fixture("roundtrip");
+        let st = AppState::new(root.clone());
+        let patch = SettingsPatch {
+            notify_wecom_send_video: Some(false),
+            notify_wecom_events: Some(false),
+            camera_source: Some("".into()),
+            storage_max_total_gb: Some(50.0),
+            record_pre_roll_seconds: Some(10),
+            record_max_seconds: Some(420),
+            vision_low_light_enabled: Some(false),
+            vision_threshold_low: Some(0.25),
+            vision_threshold_cluster: Some(0.48),
+            vision_prompt_after_hits: Some(5),
+            voice_enabled: Some(true),
+            voice_text: Some("  欢迎回家  ".into()),
+            voice_cooldown_seconds: Some(90),
+            voice_volume: Some(0.6),
+            heartbeat_interval_minutes: Some(45),
+            camera_index: Some(2),
+            ..Default::default()
+        };
+        let saved = save_settings_impl(&st, &patch).unwrap();
+        assert!(!saved.notify.wecom_bot.send_video);
+        assert!(!saved.notify.wecom_bot.events);
+        assert!(saved.camera.source.is_none());
+        assert_eq!(saved.camera.index, 2);
+        assert!((saved.storage.max_total_gb - 50.0).abs() < 1e-6);
+        assert_eq!(saved.record.pre_roll_seconds, 10);
+        assert_eq!(saved.record.max_seconds, 420);
+        assert!(!saved.vision.low_light_enabled);
+        assert!((saved.vision.threshold_low - 0.25).abs() < 1e-4);
+        assert!((saved.vision.threshold_cluster - 0.48).abs() < 1e-4);
+        assert_eq!(saved.vision.prompt_after_hits, 5);
+        assert!(saved.voice.enabled);
+        assert_eq!(saved.voice.text, "欢迎回家");
+        assert_eq!(saved.voice.cooldown_seconds, 90);
+        assert!((saved.voice.volume - 0.6).abs() < 1e-6);
+        assert_eq!(saved.heartbeat.interval_minutes, 45);
+        // fresh load from disk must parse cleanly
+        let cfg = load_config_with_root(&root.join("config.yaml"), Some(&root)).unwrap();
+        assert_eq!(cfg.record.as_ref().unwrap().get("max_seconds").and_then(|v| v.as_u64()), Some(420));
+        assert_eq!(cfg.heartbeat.as_ref().unwrap().get("interval_minutes").and_then(|v| v.as_u64()), Some(45));
+        // secret update via valid URL works
+        let saved2 = save_settings_impl(&st, &SettingsPatch { notify_wecom_webhook: Some("https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=NEWKEY999".into()), ..Default::default() }).unwrap();
+        assert!(saved2.notify.wecom_bot.webhook_masked.contains("key=***"));
+        let local_text = fs::read_to_string(root.join("config.local.yaml")).unwrap();
+        assert!(local_text.contains("NEWKEY999"));
+        cleanup(&root);
+    }
+
+    #[test]
+    fn cli_arg_builders_include_send_and_mode_flags() {
+        let a = notify_test_args("C:/cfg/config.yaml", "C:/root", "wecom_bot", false);
+        assert_eq!(a[0], "--config");
+        assert!(a.contains(&"notify".to_string()) && a.contains(&"wecom_bot".to_string()));
+        assert!(!a.contains(&"--send".to_string()));
+        let b = notify_test_args("C:/cfg/config.yaml", "C:/root", "wecom_bot", true);
+        assert_eq!(b.last().map(|s| s.as_str()), Some("--send"));
+        let s = agent_start_args("C:/root", "C:/root/config.yaml");
+        assert_eq!(s, vec!["start", "--root", "C:/root", "--config", "C:/root/config.yaml"]);
+        let t = agent_stop_args("C:/root", "C:/root/config.yaml");
+        assert_eq!(t[0], "stop");
+        assert!(t.contains(&"--config".to_string()));
+        assert_eq!(autostart_args(None), vec!["autostart", "--status", "--json"]);
+        assert_eq!(autostart_args(Some(true)), vec!["autostart", "--enable", "--json"]);
+        assert_eq!(autostart_args(Some(false)), vec!["autostart", "--disable", "--json"]);
+    }
+
+    #[test]
+    fn parse_autostart_json_handles_status_and_actions() {
+        let st = parse_autostart_json(r#"{"ok":true,"enabled":true,"key":"HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run","value_name":"room-watch","command":"C:/rw-aux.exe"}"#).unwrap();
+        assert!(st.ok && st.enabled);
+        assert_eq!(st.value_name.as_deref(), Some("room-watch"));
+        assert!(st.message.contains("已开启"));
+        let en = parse_autostart_json(r#"{"ok":true,"action":"enable","key":"HKCU\\Run","value_name":"room-watch","command":"x"}"#).unwrap();
+        assert!(en.enabled && en.message.contains("已开启"));
+        let dis = parse_autostart_json(r#"{"ok":true,"action":"disable","removed":true}"#).unwrap();
+        assert!(!dis.enabled && dis.message.contains("已关闭"));
+        assert!(parse_autostart_json("not json").is_err());
+        // missing tool -> readable failure, no panic
+        let root = temp_root("notool");
+        let s = AppState::new(root.clone()).with_tool_dir(root.join("no-such-dir"));
+        let r = autostart_status_impl(&s);
+        assert!(!r.ok && r.error.is_some());
+        cleanup(&root);
+    }
+
+    #[test]
+    fn settings_page_helpers_keep_passthrough_defaults() {
+        let root = temp_root("minimal");
+        fs::write(root.join("config.yaml"), "camera:\n  index: 0\n").unwrap();
+        let st = AppState::new(root.clone());
+        let s = get_settings_impl(&st).unwrap();
+        assert_eq!(s.snapshot.keep_days, 30);
+        assert_eq!(s.record.pre_roll_seconds, 8);
+        assert_eq!(s.record.max_seconds, 300);
+        assert_eq!(s.voice.cooldown_seconds, 60);
+        assert_eq!(s.voice.volume_mode, "off");
+        assert_eq!(s.heartbeat.interval_minutes, 30);
+        assert!(!s.notify.wecom_bot.webhook_set);
+        assert_eq!(s.notify.wecom_bot.webhook_masked, "");
+        assert!(!s.heartbeat.url_set);
+        cleanup(&root);
+    }
+
+    // ---- P3b 既有 4 项测试迁移到 lib（保持既有 136 项不丢） ----
+
+    #[test]
+    fn safe_media_only_allows_captures_and_identity() {
+        let root = PathBuf::from("D:/proj");
+        let st = AppState::new(root);
+        let ok1 = st.safe_media("D:/proj/data/captures/2026-12-26/090000.jpg");
+        assert!(ok1.is_some(), "{ok1:?}");
+        let ok2 = st.safe_media("data/identity/faces/a.jpg");
+        assert!(ok2.is_some(), "{ok2:?}");
+        assert!(st.safe_media("D:/proj/var/db/outbox.db").is_none());
+        assert!(st.safe_media("D:/proj/data/captures/../../secret.txt").is_none());
+        assert!(st.safe_media("D:/other/data/captures/x.jpg").is_none());
+        assert!(st.safe_media("").is_none());
+        let ok3 = st.safe_media("data/captures/2026-12-26/090000.mp4").unwrap();
+        assert!(ok3.ends_with("data/captures/2026-12-26/090000.mp4"));
+    }
+
+    #[test]
+    fn list_captures_groups_pairs_and_limits_legacy() {
+        let root = temp_root("cap");
+        let st = AppState::new(root.clone());
+        let d1 = root.join("data/captures/2026-12-25");
+        let d2 = root.join("data/captures/2026-12-26");
+        fs::create_dir_all(&d1).unwrap();
+        fs::create_dir_all(&d2).unwrap();
+        fs::write(d1.join("230700.jpg"), b"a").unwrap();
+        fs::write(d1.join("230700.mp4"), b"video").unwrap();
+        fs::write(d2.join("090510.jpg"), b"bb").unwrap();
+        fs::write(d2.join("214208.jpg"), b"ccc").unwrap();
+        fs::write(d2.join("214208.mp4"), b"video2").unwrap();
+        fs::write(d2.join("readme.txt"), b"ignore").unwrap();
+        fs::create_dir_all(root.join("data/captures/not-a-date")).unwrap();
+        let days = list_captures_impl(&st, 100);
+        assert_eq!(days.len(), 2);
+        assert_eq!(days[0].date, "2026-12-26");
+        assert_eq!(days[0].items.len(), 2);
+        assert_eq!(days[0].items[0].time, "214208");
+        assert!(days[0].items[0].mp4.as_deref().unwrap().ends_with("214208.mp4"));
+        assert_eq!(days[0].items[0].bytes, 3);
+        assert!(days[0].items[1].mp4.is_none());
+        assert_eq!(days[1].date, "2026-12-25");
+        assert!(days[1].items[0].mp4.is_some());
+        let limited = list_captures_impl(&st, 2);
+        assert_eq!(limited.len(), 1);
+        assert_eq!(limited[0].items.len(), 2);
+        cleanup(&root);
+    }
+
+    #[test]
+    fn video_sidecar_pending_then_ready_and_legacy_visible() {
+        let root = temp_root("vsidecar");
+        let st = AppState::new(root.clone());
+        let dir = root.join("data/captures/2026-12-26");
+        fs::create_dir_all(&dir).unwrap();
+        // 未收尾录像：有 .recording，无 .ready
+        fs::write(dir.join("092000.jpg"), b"jpg").unwrap();
+        fs::write(dir.join("092000.mp4"), b"partial").unwrap();
+        fs::write(dir.join("092000.mp4.recording"), b"started").unwrap();
+        // 旧版已收尾录像：没有任何 sidecar，仍应可看
+        fs::write(dir.join("093000.jpg"), b"jpg2").unwrap();
+        fs::write(dir.join("093000.mp4"), b"complete").unwrap();
+
+        let days = list_captures_impl(&st, 100);
+        assert_eq!(days.len(), 1);
+        let items = &days[0].items;
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].time, "093000");
+        assert!(items[0].mp4.is_some(), "旧版已收尾 mp4 应可看");
+        assert!(!items[0].mp4_pending);
+        assert_eq!(items[1].time, "092000");
+        assert!(items[1].mp4.is_none(), "未收尾 mp4 不应暴露");
+        assert!(items[1].mp4_pending, "应提示录像生成中");
+
+        // 事件接口同样处理
+        fs::create_dir_all(root.join("var/db")).unwrap();
+        let conn = Connection::open(root.join("var/db/outbox.db")).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE events(id INTEGER PRIMARY KEY AUTOINCREMENT, ts_ms INTEGER NOT NULL, \
+             kind TEXT NOT NULL, label TEXT NOT NULL DEFAULT '', person_id INTEGER, cluster_id INTEGER, \
+             name TEXT, hits INTEGER NOT NULL DEFAULT 0, snapshot_path TEXT, video_path TEXT, \
+             prompt INTEGER NOT NULL DEFAULT 0, meta_json TEXT NOT NULL DEFAULT '{}');",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO events(ts_ms, kind, label, hits, prompt, snapshot_path, video_path, meta_json) VALUES \
+             (1000,'owner_enter','owner',1,0,?1,?2,'{}'), (2000,'owner_enter','owner',1,0,?1,?3,'{}')",
+            rusqlite::params![
+                dir.join("092000.jpg").to_string_lossy().to_string(),
+                dir.join("092000.mp4").to_string_lossy().to_string(),
+                dir.join("093000.mp4").to_string_lossy().to_string(),
+            ],
+        )
+        .unwrap();
+        drop(conn);
+        let rows = list_events_impl(&st, 10, 0).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].ts_ms, 2000);
+        assert!(rows[0].video_path.is_some() && !rows[0].video_pending);
+        assert_eq!(rows[1].ts_ms, 1000);
+        assert!(rows[1].video_path.is_none() && rows[1].video_pending);
+
+        // 收尾：删除 .recording 并写 .ready 后立即可看
+        fs::remove_file(dir.join("092000.mp4.recording")).unwrap();
+        fs::write(dir.join("092000.mp4.ready"), b"bytes=9").unwrap();
+        let rows2 = list_events_impl(&st, 10, 0).unwrap();
+        assert!(rows2[1].video_path.is_some() && !rows2[1].video_pending, "{:?}", rows2[1]);
+        let days2 = list_captures_impl(&st, 100);
+        assert!(days2[0].items[1].mp4.is_some() && !days2[0].items[1].mp4_pending);
+        cleanup(&root);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn run_tool_captures_output_and_enforces_timeout() {
+        let echo = run_tool(
+            Path::new("cmd.exe"),
+            &["/C".to_string(), "echo rw-tool-ok".to_string()],
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        assert_eq!(echo.code, 0);
+        assert!(echo.stdout.contains("rw-tool-ok"), "stdout={:?}", echo.stdout);
+        assert!(echo.stderr.is_empty());
+
+        let t = Instant::now();
+        let res = run_tool(
+            Path::new("cmd.exe"),
+            &["/C".to_string(), "ping -n 30 127.0.0.1 >nul".to_string()],
+            Duration::from_millis(400),
+        );
+        assert!(res.is_err(), "长命令应超时返回");
+        assert!(t.elapsed() < Duration::from_secs(3), "超时耗时过长: {:?}", t.elapsed());
+    }
+
+    #[test]
+    fn list_events_missing_db_is_empty_and_reads_rows_legacy() {
+        let root = temp_root("ev");
+        let st = AppState::new(root.clone());
+        assert!(list_events_impl(&st, 10, 0).unwrap().is_empty());
+        fs::create_dir_all(root.join("var/db")).unwrap();
+        let db = root.join("var/db/outbox.db");
+        let conn = Connection::open(&db).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE events(id INTEGER PRIMARY KEY AUTOINCREMENT, ts_ms INTEGER NOT NULL, \
+             kind TEXT NOT NULL, label TEXT NOT NULL DEFAULT '', person_id INTEGER, cluster_id INTEGER, \
+             name TEXT, hits INTEGER NOT NULL DEFAULT 0, snapshot_path TEXT, video_path TEXT, \
+             prompt INTEGER NOT NULL DEFAULT 0, meta_json TEXT NOT NULL DEFAULT '{}');",
+        )
+        .unwrap();
+        let snap = root.join("data/captures/2026-12-26/214208.jpg");
+        fs::create_dir_all(snap.parent().unwrap()).unwrap();
+        fs::write(&snap, b"x").unwrap();
+        conn.execute(
+            "INSERT INTO events(ts_ms, kind, label, hits, prompt, snapshot_path, meta_json) VALUES \
+             (1000,'stranger_enter','stranger',2,0,?1,'{}'), \
+             (2000,'stranger_mark_prompt','stranger',3,1,?1,'{}'), \
+             (3000,'owner_enter','owner',1,0,'D:/outside/x.jpg','{}')",
+            rusqlite::params![snap.to_string_lossy().to_string()],
+        )
+        .unwrap();
+        drop(conn);
+        let rows = list_events_impl(&st, 2, 0).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].kind, "owner_enter");
+        assert!(rows[0].snapshot_path.is_none(), "outside path must be stripped");
+        assert_eq!(rows[1].kind, "stranger_mark_prompt");
+        assert!(rows[1].prompt);
+        assert!(rows[1].snapshot_path.is_some());
+        let page2 = list_events_impl(&st, 2, 2).unwrap();
+        assert_eq!(page2.len(), 1);
+        assert_eq!(page2[0].kind, "stranger_enter");
+        cleanup(&root);
+    }
+
+    #[test]
+    fn vision_summary_counts_only_stranger_clusters_legacy() {
+        let root = temp_root("vis");
+        let st = AppState::new(root.clone());
+        let empty = vision_summary_impl(&st);
+        assert!(!empty.available);
+        assert_eq!(empty.stranger_pending, 0);
+        fs::create_dir_all(root.join("var/db")).unwrap();
+        let conn = Connection::open(root.join("var/db/vision.db")).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE persons(id INTEGER PRIMARY KEY, kind TEXT NOT NULL, name TEXT, created_at INTEGER); \
+             CREATE TABLE clusters(id INTEGER PRIMARY KEY, person_id INTEGER NOT NULL, best_face_path TEXT, \
+             first_seen INTEGER NOT NULL, last_seen INTEGER NOT NULL, hits INTEGER NOT NULL DEFAULT 0);",
+        )
+        .unwrap();
+        conn.execute_batch(
+            "INSERT INTO persons VALUES(1,'stranger',NULL,1),(2,'known','小李',2),(3,'stranger',NULL,3); \
+             INSERT INTO clusters VALUES(10,1,'D:/x/data/identity/faces/a.jpg',100,200,3),(11,2,NULL,100,300,12),(12,3,NULL,100,400,1);",
+        )
+        .unwrap();
+        drop(conn);
+        let sum = vision_summary_impl(&st);
+        assert!(sum.available, "{:?}", sum.error);
+        assert_eq!(sum.stranger_pending, 2);
+        assert_eq!(sum.strangers[0].cluster_id, 12);
+        assert_eq!(sum.strangers[1].hits, 3);
+        cleanup(&root);
+    }
+
+    // ---- F2a 新增：安装模式数据根 / onboarded / 向导命令 ----
+
+    #[test]
+    fn resolve_root_installed_mode_uses_localappdata_and_overrides() {
+        let base = temp_root("rootmode");
+        let install = base.join("install");
+        fs::create_dir_all(&install).unwrap();
+        let lad = base.join("lad");
+        let exe = install.join("rw-app.exe");
+        let args: Vec<String> = vec!["rw-app.exe".into()];
+        // 无 installed.flag → 便携模式 root = exe 目录
+        assert_eq!(
+            resolve_root_from_with(&args, None, Some(&exe), Some(lad.to_str().unwrap())).unwrap(),
+            install
+        );
+        // 有 installed.flag → %LOCALAPPDATA%\room-watch
+        fs::write(install.join("installed.flag"), b"1").unwrap();
+        assert_eq!(
+            resolve_root_from_with(&args, None, Some(&exe), Some(lad.to_str().unwrap())).unwrap(),
+            lad.join("room-watch")
+        );
+        // LOCALAPPDATA 空/缺失 → 回落 exe 目录
+        assert_eq!(resolve_root_from_with(&args, None, Some(&exe), Some("  ")).unwrap(), install);
+        assert_eq!(resolve_root_from_with(&args, None, Some(&exe), None).unwrap(), install);
+        // --root / RW_ROOT 优先于安装模式
+        let a2 = vec!["rw-app.exe".into(), "--root".into(), "D:/custom".into()];
+        assert_eq!(
+            resolve_root_from_with(&a2, Some("D:/env"), Some(&exe), Some(lad.to_str().unwrap())).unwrap(),
+            PathBuf::from("D:/custom")
+        );
+        assert_eq!(
+            resolve_root_from_with(&args, Some("D:/env"), Some(&exe), Some(lad.to_str().unwrap())).unwrap(),
+            PathBuf::from("D:/env")
+        );
+        cleanup(&base);
+    }
+
+    #[test]
+    fn installed_default_config_uses_absolute_models_and_parses() {
+        let base = temp_root("instcfg");
+        let install = base.join("install dir");
+        fs::create_dir_all(&install).unwrap();
+        fs::write(install.join("installed.flag"), b"1").unwrap();
+        let lad = base.join("lad");
+        let root = lad.join("room-watch");
+        let prefix = install.to_string_lossy().replace('\\', "/");
+        // 纯函数渲染：models/ 前缀替换为安装目录绝对路径
+        let rendered = render_default_config(DEFAULT_CONFIG_YAML, &installed_model_prefix(&install));
+        assert!(rendered.contains(&format!("onnx_model: {prefix}/models/yolov8n.onnx")));
+        assert!(rendered.contains(&format!("det: {prefix}/models/det_10g.onnx")));
+        assert!(rendered.contains(&format!("lite_rec: {prefix}/models/w600k_mbf.onnx")));
+        assert!(rendered.contains("dir: data/captures"), "data/ 仍相对数据根");
+        // ensure_default_config_with 安装模式写出绝对模型路径并可被 rw_core 解析
+        assert!(ensure_default_config_with(&root, Some(&install), Some(lad.to_str().unwrap())).unwrap());
+        let cfg_path = root.join("config.yaml");
+        let text = fs::read_to_string(&cfg_path).unwrap();
+        assert!(text.contains(&format!("rec: {prefix}/models/w600k_r50.onnx")));
+        let cfg = load_config_with_root(&cfg_path, Some(&root)).unwrap();
+        let norm = |s: &str| s.replace('\\', "/").to_lowercase();
+        assert_eq!(norm(&cfg.vision.models.det), format!("{prefix}/models/det_10g.onnx").to_lowercase());
+        let det_model = cfg
+            .detector
+            .as_ref()
+            .and_then(|d| d.get("onnx_model"))
+            .and_then(|v| v.as_str())
+            .expect("detector.onnx_model");
+        assert_eq!(norm(det_model), format!("{prefix}/models/yolov8n.onnx").to_lowercase());
+        // 便携模式（无 installed.flag 路径 / 非 LOCALAPPDATA root）保持相对模型路径
+        let portable_root = base.join("portable");
+        assert!(ensure_default_config_with(&portable_root, Some(&install), Some(lad.to_str().unwrap())).unwrap());
+        let ptext = fs::read_to_string(portable_root.join("config.yaml")).unwrap();
+        assert!(ptext.contains("det: models/det_10g.onnx"), "portable keeps relative models");
+        assert_eq!(ptext, DEFAULT_CONFIG_YAML);
+        cleanup(&base);
+    }
+
+    #[test]
+    fn ui_onboarded_defaults_false_and_roundtrips_true() {
+        let root = fixture("onboarded");
+        let st = AppState::new(root.clone());
+        let s0 = get_settings_impl(&st).unwrap();
+        assert!(!s0.ui.onboarded);
+        let s1 = save_settings_impl(&st, &SettingsPatch { ui_onboarded: Some(true), ..Default::default() }).unwrap();
+        assert!(s1.ui.onboarded);
+        let local = fs::read_to_string(root.join("config.local.yaml")).unwrap();
+        let doc = serde_yaml::from_str::<Value>(&local).unwrap();
+        assert_eq!(doc["ui"]["onboarded"].as_bool(), Some(true));
+        assert!(get_settings_impl(&st).unwrap().ui.onboarded);
+        cleanup(&root);
+    }
+
+    #[test]
+    fn ui_onboarded_main_and_local_precedence() {
+        let root = temp_root("onbprec");
+        fs::write(root.join("config.yaml"), "ui:\n  onboarded: true\n").unwrap();
+        let st = AppState::new(root.clone());
+        assert!(read_ui_onboarded(&st));
+        fs::write(root.join("config.local.yaml"), "ui:\n  onboarded: false\n").unwrap();
+        assert!(!read_ui_onboarded(&st));
+        fs::remove_file(root.join("config.local.yaml")).unwrap();
+        fs::write(root.join("config.yaml"), "camera:\n  index: 0\n").unwrap();
+        assert!(!read_ui_onboarded(&st));
+        cleanup(&root);
+    }
+
+    #[test]
+    fn parse_camera_list_output_handles_noise_and_failure() {
+        let out = "[dshow @ 0001] noise line\n{\"ok\":true,\"videos\":[\"EMEET SmartCam C60E 4K\",\"Camera (NVIDIA Broadcast)\"],\"audios\":[\"Mic\"]}\n";
+        let r = parse_camera_list_output(out).unwrap();
+        assert!(r.ok);
+        assert_eq!(r.videos.len(), 2);
+        assert_eq!(r.videos[1], "Camera (NVIDIA Broadcast)");
+        assert_eq!(r.audios, vec!["Mic".to_string()]);
+        let f = parse_camera_list_output("log\n{\"ok\":false,\"error\":\"ffmpeg missing\"}\n").unwrap();
+        assert!(!f.ok && f.videos.is_empty());
+        assert_eq!(f.error.as_deref(), Some("ffmpeg missing"));
+        // 最后一行有效 JSON 优先
+        let two = "{\"ok\":false,\"error\":\"old\"}\n{\"ok\":true,\"videos\":[\"A\"],\"audios\":[]}\n";
+        assert_eq!(parse_camera_list_output(two).unwrap().videos, vec!["A".to_string()]);
+        assert!(parse_camera_list_output("no json here").is_err());
+        assert!(parse_camera_list_output("").is_err());
+        assert_eq!(media_list_args(), vec!["probe", "--list", "--json"]);
+    }
+
+    #[test]
+    fn list_cameras_missing_tool_returns_readable_error() {
+        let root = temp_root("nolisttool");
+        let st = AppState::new(root.clone()).with_tool_dir(root.join("no-tools"));
+        let r = list_cameras_impl(&st);
+        assert!(!r.ok);
+        assert!(r.videos.is_empty());
+        assert!(r.error.unwrap().contains("rw-media-cli"));
+        cleanup(&root);
+    }
+
+    #[test]
+    fn probe_camera_args_and_missing_tool_failure() {
+        let args = probe_camera_args(1, "D:/root/var/state/probe_camera.jpg", Some("D:/root/config.yaml"));
+        assert_eq!(args[0], "probe");
+        assert_eq!(
+            args.iter().position(|a| a == "--device").map(|i| args[i + 1].as_str()),
+            Some("1")
+        );
+        assert_eq!(
+            args.iter().position(|a| a == "--out").map(|i| args[i + 1].as_str()),
+            Some("D:/root/var/state/probe_camera.jpg")
+        );
+        assert!(args.contains(&"--config".to_string()));
+        let no_cfg = probe_camera_args(0, "x.jpg", None);
+        assert!(!no_cfg.contains(&"--config".to_string()));
+        let root = temp_root("nocam");
+        let st = AppState::new(root.clone()).with_tool_dir(root.join("no-tools"));
+        let r = probe_camera_impl(&st, 0);
+        assert!(!r.ok);
+        assert!(r.image_path.is_none());
+        assert!(r.error.unwrap().contains("rw-media-cli"));
+        let too_big = probe_camera_impl(&st, 65);
+        assert!(!too_big.ok);
+        assert!(too_big.error.unwrap().contains("0–64"));
+        cleanup(&root);
+    }
+
+    #[test]
+    fn enroll_owner_args_parse_and_validation() {
+        let args = enroll_owner_args(
+            "本人",
+            "D:/root/var/state/probe_camera.jpg",
+            "D:/root/data/identity/templates.json",
+            "D:/root/config.yaml",
+            Some("D:/app/models"),
+        );
+        assert_eq!(args[0], "enroll");
+        let val = |flag: &str| args.iter().position(|a| a == flag).map(|i| args[i + 1].clone());
+        assert_eq!(val("--name").as_deref(), Some("本人"));
+        assert_eq!(val("--img").as_deref(), Some("D:/root/var/state/probe_camera.jpg"));
+        assert_eq!(val("--kind").as_deref(), Some("owner"));
+        assert_eq!(val("--store").as_deref(), Some("D:/root/data/identity/templates.json"));
+        assert_eq!(val("--config").as_deref(), Some("D:/root/config.yaml"));
+        assert_eq!(val("--models-dir").as_deref(), Some("D:/app/models"));
+        let no_md = enroll_owner_args("n", "i.jpg", "s.json", "c.yaml", None);
+        assert!(!no_md.contains(&"--models-dir".to_string()));
+        assert_eq!(
+            parse_enroll_templates("loading...\nenroll status=ok name=本人 kind=owner templates=4 store=D:/x/templates.json\n"),
+            Some(4)
+        );
+        assert_eq!(parse_enroll_templates("enroll status=ok name=a kind=owner templates=2"), Some(2));
+        assert_eq!(parse_enroll_templates("garbage templates=9"), None);
+        let root = temp_root("enrollval");
+        let st = AppState::new(root.clone());
+        let jpg = root.join("me.JPG");
+        fs::write(&jpg, b"jpg").unwrap();
+        let png = root.join("me.png");
+        fs::write(&png, b"png").unwrap();
+        let bad = root.join("me.gif");
+        fs::write(&bad, b"gif").unwrap();
+        assert!(validate_enroll_image_path(&st, jpg.to_str().unwrap()).is_ok());
+        assert!(validate_enroll_image_path(&st, png.to_str().unwrap()).is_ok());
+        assert!(validate_enroll_image_path(&st, bad.to_str().unwrap()).is_err());
+        assert!(validate_enroll_image_path(&st, root.join("missing.jpg").to_str().unwrap()).is_err());
+        assert!(validate_enroll_image_path(&st, "  ").is_err());
+        let st2 = AppState::new(root.clone()).with_tool_dir(root.join("no-tools"));
+        let r1 = enroll_owner_impl(&st2, "  ", Some(jpg.to_str().unwrap()), false, None);
+        assert!(!r1.ok);
+        assert!(r1.error.unwrap().contains("称呼"));
+        let r2 = enroll_owner_impl(&st2, "本人", Some(jpg.to_str().unwrap()), false, None);
+        assert!(!r2.ok);
+        assert!(r2.error.unwrap().contains("rw-vision-cli"));
+        assert_eq!(r2.templates_added, 0);
+        cleanup(&root);
+    }
+
+    #[test]
+    fn safe_state_media_allows_only_probe_and_enroll_shots() {
+        let root = PathBuf::from("D:/proj");
+        let st = AppState::new(root);
+        assert!(st.safe_state_media("D:/proj/var/state/probe_camera.jpg").is_some());
+        assert!(st.safe_state_media("var/state/probe_1.jpg").is_some());
+        assert!(st.safe_state_media("D:/proj/var/state/enroll_shot.jpg").is_some());
+        assert!(st.safe_state_media("D:/proj/var/state/other.jpg").is_none());
+        assert!(st.safe_state_media("D:/proj/var/state/probe_camera.png").is_none());
+        assert!(st.safe_state_media("D:/proj/var/state/../captures/x/probe_a.jpg").is_none());
+        assert!(st.safe_state_media("D:/proj/var/state/probe_x.jpg/../../secret.jpg").is_none());
+        assert!(st.safe_state_media("D:/proj/var/state/enroll_shot2.jpg").is_none());
+        assert!(st.safe_state_media("D:/proj/data/captures/2026-12-26/probe_a.jpg").is_none());
+        assert!(st.safe_state_media("").is_none());
+        assert!(probe_camera_out_path(Path::new("D:/proj")).ends_with(Path::new("var/state/probe_camera.jpg")));
+        assert!(enroll_shot_out_path(Path::new("D:/proj")).ends_with(Path::new("var/state/enroll_shot.jpg")));
+    }
+}

@@ -1,0 +1,23 @@
+[package]
+name = "rw-media"
+version = "0.1.0"
+edition = "2021"
+license = "AGPL-3.0-only"
+description = "room-watch media pipeline: capture, motion gate, YOLOv8n person detection, JPEG snapshot, H.264 recording with pre-roll"
+
+[lib]
+name = "rw_media"
+path = "src/lib.rs"
+
+[[bin]]
+name = "rw-media-cli"
+path = "src/bin/rw-media-cli.rs"
+
+[dependencies]
+# GNU 工具链下不能用 download-binaries；与 rw-vision 相同走 load-dynamic + 运行时 onnxruntime.dll
+ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "load-dynamic", "api-31"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_yaml = "0.9"
+rw-core = { path = "../rw-core" }

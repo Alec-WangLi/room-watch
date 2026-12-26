@@ -1,0 +1,25 @@
+[package]
+name = "rw-vision"
+version = "0.1.0"
+edition = "2021"
+license = "AGPL-3.0-only"
+description = "room-watch face pipeline: low-light enhance, quality gate, SCRFD detection, ArcFace embedding, matching, stranger clustering"
+
+[lib]
+name = "rw_vision"
+path = "src/lib.rs"
+
+[[bin]]
+name = "rw-vision-cli"
+path = "src/bin/rw-vision-cli.rs"
+
+[dependencies]
+# GNU 工具链下不能用 download-binaries（仅 msvc 预编译包），统一 load-dynamic + 运行时 onnxruntime.dll
+ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "load-dynamic", "api-31"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_yaml = "0.9"
+rusqlite = { version = "0.32", features = ["bundled"] }
+# prepare 阶段按行并行（CLAHE/双边/锐化）
+rayon = "1"

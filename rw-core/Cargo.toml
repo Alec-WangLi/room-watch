@@ -1,0 +1,23 @@
+[package]
+name = "rw-core"
+version = "0.1.0"
+edition = "2021"
+license = "AGPL-3.0-only"
+description = "room-watch core: config merge/paths, events + SQLite outbox, notification channels, stranger prompt policy, CLI"
+
+[lib]
+name = "rw_core"
+path = "src/lib.rs"
+
+[[bin]]
+name = "rw-core-cli"
+path = "src/bin/rw-core-cli.rs"
+
+[dependencies]
+rw-vision = { path = "../rw-vision" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_yaml = "0.9"
+rusqlite = { version = "0.32", features = ["bundled"] }
+# 纯离线单测走 mock Transport；真实 HTTP 仅在 CLI `--send` 时发生（Windows schannel，无需 OpenSSL）
+ureq = { version = "3.6", default-features = false, features = ["native-tls", "json"] }

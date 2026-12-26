@@ -1,0 +1,372 @@
+// room-watch desktop shell (P3c): Tauri 2 window + thin command wrappers.
+// All logic lives in lib.rs (rw_app) so it can be unit tested without a webview.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use tauri::{AppHandle, Manager, State};
+
+use rw_app::{
+    app_info_impl, autostart_status_impl, enroll_owner_impl, get_settings_impl, is_under,
+    list_cameras_impl, list_captures_impl, list_events_impl, list_people_impl, mark_person_impl,
+    normalize_lexical, probe_camera_impl, run_status, save_settings_impl, set_autostart_impl,
+    start_monitor_impl, stop_monitor_impl, test_notify_impl, vision_summary_impl, AppInfo,
+    AppState, AutostartResult, CameraListResult, CaptureDay, ControlResult, EnrollOwnerResult,
+    EventRow, MarkPersonReq, MarkResult, MaskedSettings, NotifyTestResult, PeoplePayload,
+    ProbeCameraResult, SettingsPatch, StatusPayload, VisionSummary,
+};
+
+fn now_ms() -> u128 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0)
+}
+
+fn resolve_root() -> Result<PathBuf, String> {
+    let args: Vec<String> = std::env::args().collect();
+    let env_root = std::env::var("RW_ROOT").ok();
+    let exe = std::env::current_exe().ok();
+    if let Some(p) = rw_app::resolve_root_from(&args, env_root.as_deref(), exe.as_deref()) {
+        return Ok(p);
+    }
+    std::env::current_dir().map_err(|e| format!("无法获取当前目录：{e}"))
+}
+
+// ---------------------------------------------------------------- commands
+
+#[tauri::command]
+async fn get_status(state: State<'_, AppState>) -> Result<StatusPayload, String> {
+    let st = state.inner().clone();
+    Ok(match tauri::async_runtime::spawn_blocking(move || run_status(&st)).await {
+        Ok(p) => p,
+        Err(e) => StatusPayload::err(format!("状态查询异常：{e}")),
+    })
+}
+
+#[tauri::command]
+async fn list_events(state: State<'_, AppState>, limit: u32, offset: u32) -> Result<Vec<EventRow>, String> {
+    let st = state.inner().clone();
+    match tauri::async_runtime::spawn_blocking(move || list_events_impl(&st, limit, offset)).await {
+        Ok(r) => r,
+        Err(e) => Err(format!("事件查询异常：{e}")),
+    }
+}
+
+#[tauri::command]
+async fn list_captures(state: State<'_, AppState>, limit: u32) -> Result<Vec<CaptureDay>, String> {
+    let st = state.inner().clone();
+    Ok(match tauri::async_runtime::spawn_blocking(move || list_captures_impl(&st, limit)).await {
+        Ok(v) => v,
+        Err(_) => Vec::new(),
+    })
+}
+
+#[tauri::command]
+async fn get_vision_summary(state: State<'_, AppState>) -> Result<VisionSummary, String> {
+    let st = state.inner().clone();
+    Ok(match tauri::async_runtime::spawn_blocking(move || vision_summary_impl(&st)).await {
+        Ok(v) => v,
+        Err(e) => VisionSummary {
+            available: false,
+            stranger_pending: 0,
+            strangers: Vec::new(),
+            error: Some(format!("识别摘要异常：{e}")),
+        },
+    })
+}
+
+#[tauri::command]
+async fn app_info(state: State<'_, AppState>) -> Result<AppInfo, String> {
+    let st = state.inner().clone();
+    Ok(match tauri::async_runtime::spawn_blocking(move || app_info_impl(&st)).await {
+        Ok(v) => v,
+        Err(e) => AppInfo {
+            root: String::new(),
+            config_path: String::new(),
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            config_loaded: false,
+            config_error: Some(format!("app_info 异常：{e}")),
+            selftest_page: None,
+            selftest: false,
+        },
+    })
+}
+
+#[tauri::command]
+async fn list_people(state: State<'_, AppState>) -> Result<PeoplePayload, String> {
+    let st = state.inner().clone();
+    match tauri::async_runtime::spawn_blocking(move || list_people_impl(&st)).await {
+        Ok(v) => Ok(v),
+        Err(e) => Err(format!("人物查询异常：{e}")),
+    }
+}
+
+#[tauri::command]
+async fn mark_person(state: State<'_, AppState>, req: MarkPersonReq) -> Result<MarkResult, String> {
+    let st = state.inner().clone();
+    match tauri::async_runtime::spawn_blocking(move || mark_person_impl(&st, &req)).await {
+        Ok(r) => r,
+        Err(e) => Err(format!("人物操作异常：{e}")),
+    }
+}
+
+#[tauri::command]
+async fn get_settings(state: State<'_, AppState>) -> Result<MaskedSettings, String> {
+    let st = state.inner().clone();
+    match tauri::async_runtime::spawn_blocking(move || get_settings_impl(&st)).await {
+        Ok(r) => r,
+        Err(e) => Err(format!("设置读取异常：{e}")),
+    }
+}
+
+#[tauri::command]
+async fn save_settings(state: State<'_, AppState>, req: SettingsPatch) -> Result<MaskedSettings, String> {
+    let st = state.inner().clone();
+    match tauri::async_runtime::spawn_blocking(move || save_settings_impl(&st, &req)).await {
+        Ok(r) => r,
+        Err(e) => Err(format!("设置保存异常：{e}")),
+    }
+}
+
+#[tauri::command]
+async fn test_notify(state: State<'_, AppState>, channel: String, send: bool) -> Result<NotifyTestResult, String> {
+    let st = state.inner().clone();
+    let ch_fallback = channel.clone();
+    Ok(match tauri::async_runtime::spawn_blocking(move || test_notify_impl(&st, &channel, send)).await {
+        Ok(r) => r,
+        Err(e) => NotifyTestResult { ok: false, channel: ch_fallback, sent: send, output: String::new(), error: Some(format!("测试通知异常：{e}")) },
+    })
+}
+
+#[tauri::command]
+async fn start_monitor(state: State<'_, AppState>) -> Result<ControlResult, String> {
+    let st = state.inner().clone();
+    Ok(match tauri::async_runtime::spawn_blocking(move || start_monitor_impl(&st)).await {
+        Ok(r) => r,
+        Err(e) => ControlResult { ok: false, message: "启动监控异常".into(), output: String::new(), error: Some(e.to_string()) },
+    })
+}
+
+#[tauri::command]
+async fn stop_monitor(state: State<'_, AppState>) -> Result<ControlResult, String> {
+    let st = state.inner().clone();
+    Ok(match tauri::async_runtime::spawn_blocking(move || stop_monitor_impl(&st)).await {
+        Ok(r) => r,
+        Err(e) => ControlResult { ok: false, message: "停止监控异常".into(), output: String::new(), error: Some(e.to_string()) },
+    })
+}
+
+#[tauri::command]
+async fn autostart_status(state: State<'_, AppState>) -> Result<AutostartResult, String> {
+    let st = state.inner().clone();
+    Ok(match tauri::async_runtime::spawn_blocking(move || autostart_status_impl(&st)).await {
+        Ok(r) => r,
+        Err(e) => AutostartResult { ok: false, message: "读取开机自启异常".into(), error: Some(e.to_string()), ..Default::default() },
+    })
+}
+
+#[tauri::command]
+async fn set_autostart(state: State<'_, AppState>, enable: bool) -> Result<AutostartResult, String> {
+    let st = state.inner().clone();
+    Ok(match tauri::async_runtime::spawn_blocking(move || set_autostart_impl(&st, enable)).await {
+        Ok(r) => r,
+        Err(e) => AutostartResult { ok: false, message: "设置开机自启异常".into(), error: Some(e.to_string()), ..Default::default() },
+    })
+}
+
+#[tauri::command]
+async fn list_cameras(state: State<'_, AppState>) -> Result<CameraListResult, String> {
+    let st = state.inner().clone();
+    Ok(match tauri::async_runtime::spawn_blocking(move || list_cameras_impl(&st)).await {
+        Ok(r) => r,
+        Err(e) => CameraListResult {
+            ok: false,
+            videos: Vec::new(),
+            audios: Vec::new(),
+            error: Some(format!("设备枚举异常：{e}")),
+        },
+    })
+}
+
+#[tauri::command]
+async fn probe_camera(state: State<'_, AppState>, device: u32) -> Result<ProbeCameraResult, String> {
+    let st = state.inner().clone();
+    Ok(match tauri::async_runtime::spawn_blocking(move || probe_camera_impl(&st, device)).await {
+        Ok(r) => r,
+        Err(e) => ProbeCameraResult {
+            ok: false,
+            image_path: None,
+            message: "抓拍异常".into(),
+            error: Some(format!("抓拍异常：{e}")),
+        },
+    })
+}
+
+#[tauri::command(rename_all = "snake_case")]
+async fn enroll_owner(
+    state: State<'_, AppState>,
+    name: String,
+    image_path: Option<String>,
+    use_camera: bool,
+    device: Option<u32>,
+) -> Result<EnrollOwnerResult, String> {
+    let st = state.inner().clone();
+    Ok(match tauri::async_runtime::spawn_blocking(move || {
+        enroll_owner_impl(&st, &name, image_path.as_deref(), use_camera, device)
+    })
+    .await
+    {
+        Ok(r) => r,
+        Err(e) => EnrollOwnerResult {
+            ok: false,
+            message: "注册异常".into(),
+            templates_added: 0,
+            error: Some(format!("注册异常：{e}")),
+        },
+    })
+}
+
+/// Fallback for videos WebView2 cannot play: open with the system default
+/// player. Only files under `data/captures` or `data/identity` are allowed.
+#[tauri::command]
+fn open_video(path: String, state: State<'_, AppState>) -> Result<String, String> {
+    let raw = Path::new(&path);
+    let joined = if raw.is_absolute() { raw.to_path_buf() } else { state.root.join(raw) };
+    let norm = normalize_lexical(&joined).ok_or_else(|| "路径不合法".to_string())?;
+    let allowed = state.base_dirs().iter().any(|b| {
+        normalize_lexical(b).map(|bn| is_under(&bn, &norm)).unwrap_or(false)
+    });
+    if !allowed {
+        return Err("只允许打开 captures 或 identity 目录下的文件".into());
+    }
+    if !norm.is_file() {
+        return Err(format!("文件不存在：{}", norm.display()));
+    }
+    let path_str = norm.to_string_lossy().to_string();
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        Command::new("cmd")
+            .arg("/C")
+            .arg("start")
+            .arg("")
+            .arg(&path_str)
+            .creation_flags(0x0800_0000)
+            .spawn()
+            .map_err(|e| format!("启动系统播放器失败：{e}"))?;
+    }
+    #[cfg(not(windows))]
+    {
+        Command::new("xdg-open").arg(&path_str).spawn().map_err(|e| format!("启动系统播放器失败：{e}"))?;
+    }
+    Ok("已用系统播放器打开".into())
+}
+
+/// Frontend sends its identity payload after the first data load. When
+/// `RW_UI_READY_FILE` is set, the payload is written there; a one-line log is
+/// appended to the sibling `.log` file. In selftest mode (`RW_UI_SELFTEST=1`
+/// or `--selftest`) the app exits with code 0 right after writing.
+#[tauri::command]
+fn ui_ready(payload: serde_json::Value, app: AppHandle) -> Result<String, String> {
+    let ready_file = std::env::var("RW_UI_READY_FILE")
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    let selftest = std::env::var("RW_UI_SELFTEST").map(|v| v == "1").unwrap_or(false)
+        || std::env::args().any(|a| a == "--selftest");
+
+    let ts = now_ms();
+    if let Some(raw) = ready_file {
+        let path = PathBuf::from(&raw);
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)
+                    .map_err(|e| format!("create_dir_all {}: {e}", parent.display()))?;
+            }
+        }
+        let body = serde_json::to_string_pretty(&payload).map_err(|e| format!("serialize payload: {e}"))?;
+        fs::write(&path, &body).map_err(|e| format!("write {}: {e}", path.display()))?;
+
+        let log_path = path.with_extension("log");
+        if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&log_path) {
+            let _ = writeln!(
+                f,
+                "{ts} ui_ready ok selftest={selftest} bytes={} file={}",
+                body.len(),
+                path.display()
+            );
+        }
+    }
+
+    if selftest {
+        let handle = app.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(150));
+            handle.exit(0);
+        });
+    }
+    Ok("ok".to_owned())
+}
+
+fn main() {
+    let root = resolve_root().unwrap_or_else(|e| {
+        eprintln!("room-watch: {e}");
+        PathBuf::from(".")
+    });
+    match rw_app::ensure_default_config(&root) {
+        Ok(true) => eprintln!("room-watch: 已生成默认配置 {}/config.yaml", root.display()),
+        Ok(false) => {}
+        Err(e) => eprintln!("room-watch: {e}"),
+    }
+    let state = AppState::new(root);
+    eprintln!(
+        "room-watch v{} root={} config={}",
+        state.version,
+        state.root.display(),
+        state.config_path.display()
+    );
+
+    tauri::Builder::default()
+        .manage(state)
+        .setup(|app| {
+            let st = app.state::<AppState>();
+            let scope = app.asset_protocol_scope();
+            for dir in st.base_dirs() {
+                if let Err(e) = scope.allow_directory(&dir, true) {
+                    eprintln!("asset scope allow {}: {e}", dir.display());
+                }
+            }
+            // 向导预览图目录（probe_*.jpg / enroll_shot.jpg）
+            let preview_dir = st.preview_state_dir();
+            let _ = fs::create_dir_all(&preview_dir);
+            if let Err(e) = scope.allow_directory(&preview_dir, true) {
+                eprintln!("asset scope allow {}: {e}", preview_dir.display());
+            }
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            ui_ready,
+            get_status,
+            list_events,
+            list_captures,
+            get_vision_summary,
+            app_info,
+            open_video,
+            list_people,
+            mark_person,
+            get_settings,
+            save_settings,
+            test_notify,
+            start_monitor,
+            stop_monitor,
+            autostart_status,
+            set_autostart,
+            list_cameras,
+            probe_camera,
+            enroll_owner
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running room-watch");
+}

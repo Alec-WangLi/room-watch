@@ -1,0 +1,229 @@
+# room-watch 默认配置（0.1.0 · 绿色版）
+# 首次运行若本目录下没有 config.yaml，会自动生成这份模板。
+# 模型路径均为相对数据根（= exe 所在目录）的路径：models/xxx.onnx。
+# 本机敏感值（企业微信 webhook、摄像头密码、心跳 URL 等）建议写入同目录
+# config.local.yaml（界面「保存设置」会自动写入该文件并深合并），升级时不必覆盖本文件。
+
+camera:
+  index: 0            # 摄像头编号；多摄像头时依次试 1、2…
+  source: null        # 留空用本机 index；网络摄像头写 rtsp://地址（带密码请放 config.local.yaml）
+  backend: dshow
+  width: 1280
+  height: 720
+  fps: 10
+  open_timeout_ms: 5000
+  read_timeout_ms: 5000
+  reconnect_seconds: 3
+  reconnect_max_seconds: 60
+
+gate:
+  enabled: true
+  width: 160
+  diff_threshold: 12
+  min_changed_ratio: 0.004
+  force_every_seconds: 3.0
+  idle_grace_seconds: 4.0
+
+detector:
+  engine: auto
+  model: yolov8n.pt
+  onnx_model: models/yolov8n.onnx   # 随包 YOLOv8n 人形检测模型
+  threads: 2
+  conf: 0.55
+  iou: 0.45
+  imgsz: 640
+  trigger_frames: 3
+  capture_window: 8
+  cooldown_seconds: 90
+
+snapshot:
+  dir: data/captures
+  keep_days: 30
+  jpeg_quality: 90
+  draw_boxes: true
+
+record:
+  enabled: true
+  codec: avc1
+  pre_roll_seconds: 8
+  pre_roll_jpeg_quality: 80
+  pre_roll_max_mb: 128
+  min_seconds: 20
+  idle_stop_seconds: 20
+  max_seconds: 300
+  max_total_seconds: 1800
+  owner_at_computer: mute
+  queue_size: 120
+  draw_boxes: false
+  # 裸命令名：优先使用 exe 同目录的 ffmpeg.exe，找不到再走 PATH；也可写绝对路径
+  ffmpeg: ffmpeg
+  ffmpeg_encoder: auto   # auto = h264_mf → h264_nvenc → libx264
+  join_timeout_seconds: 8
+  audio:
+    enabled: false
+    device: null
+    samplerate: 16000
+    channels: 1
+    keep_wav: false
+    ffmpeg: ffmpeg
+    merge_timeout_seconds: 60
+
+behavior:
+  skip_when_user_active: true
+  idle_threshold_seconds: 120
+
+heartbeat:
+  interval_minutes: 30
+  stale_after_seconds: 120
+
+monitor:
+  heartbeat_url: ""
+  heartbeat_fail_url: ""
+  heartbeat_start_url: ""
+  heartbeat_interval_seconds: 300
+  heartbeat_timeout_seconds: 10
+
+storage:
+  database: var/db/events.db
+  status: var/state/status.json
+  max_total_gb: 20
+  min_free_gb: 3
+  check_minutes: 10
+  protect_seconds: 300
+  warn_days: 7
+
+outbox:
+  database: var/db/outbox.db
+  media_dir: var/outbox
+  max_age_days: 7
+  max_total_mb: 2048
+
+guardian:
+  check_seconds: 60
+  stale_seconds: 300
+  stall_confirmations: 2
+  max_backoff_seconds: 900
+  watcher_log: var/logs/watcher.log
+  state: var/state/guardian_state.json
+  lock: var/state/guardian.lock
+  history: var/state/guardian_history.jsonl
+  desired_state: var/state/desired_state.json
+
+health:
+  path: var/state/status.json
+  exit_record: var/state/last_exit.json
+  fault_log: var/logs/watcher-fault.log
+  snapshot_seconds: 1
+  stall_seconds: 120
+
+notify:
+  channel: wecom_bot
+  title: 房间有人进入
+  channels: null
+  wxpusher:
+    app_token: ""
+    uid: ""
+    events: true
+    digest: true
+  serverchan:
+    sendkey: ""
+    events: true
+    digest: true
+  wecom_bot:
+    webhook: ""        # 企业微信群机器人 Webhook；建议在界面设置里填（写入 config.local.yaml）
+    send_video: true
+    events: true
+    digest: true
+    video:
+      max_mb: 18
+      width: 854
+      fps: 12
+      audio: true
+  webhook:
+    url: ""
+    timeout_seconds: 10
+    max_image_mb: 1
+    events: true
+    digest: true
+
+voice:
+  enabled: true
+  text: "您已进入监控区域，请注意"
+  require_face: true
+  cooldown_seconds: 60
+  volume: 1.0
+  rate: 170
+  voice_contains: "Chinese"
+  preprocess: false
+  cache_dir: var/cache/voice
+  volume_mode: "off"
+  ensure_system_volume: 0
+  restore_system_volume: true
+  loudness:
+    target_peak_dbfs: -1.0
+    ceiling_dbfs: -0.5
+    trim: true
+    highpass_hz: 100
+    compress: true
+    threshold_dbfs: -24.0
+    ratio: 3.0
+    lookahead_ms: 20
+    smooth_ms: 15
+
+gallery:
+  host: 127.0.0.1
+  port: 8765
+  token: ""
+
+update:
+  enabled: false
+  repo: "Alec-WangLi/room-watch"
+  channel: stable
+  check_interval_hours: 24
+  allow_minor: false
+  allow_downgrade: false
+  require_checksum: true
+
+vision:
+  models:
+    det: models/det_10g.onnx
+    rec: models/w600k_r50.onnx
+    lite_det: models/det_500m.onnx
+    lite_rec: models/w600k_mbf.onnx
+    tier: auto
+  detect:
+    score_thresh: 0.40
+    nms_iou: 0.40
+    input_size: 640
+  low_light:
+    enabled: true
+    target_luma: 0.45
+    clahe_clip: 2.0
+    max_gain: 3.0
+    denoise: true
+    sharpen: false
+  quality:
+    min_det: 0.65
+    min_face_px: 48
+    min_blur: 80
+    luma: [0.18, 0.90]
+    yaw: 40
+    pitch: 30
+  thresholds:
+    high: 0.42
+    low: 0.30
+    cluster: 0.50
+  multi_frame:
+    window_ms: 2500
+    top_k: 3
+  stranger:
+    prompt_after_hits: 3
+    hit_dedup_seconds: 30
+  perf:
+    intra_threads: 0
+    det_intra_threads: 0
+    rec_intra_threads: 0
+    inter_threads: 0
+    spin: false
+    parallel_execution: false
+    prepare_threads: 0

@@ -1,46 +1,15 @@
-room-watch
-Copyright (C) 2026 Alexander Wang
+room-watch · Rust + Tauri 2 重写（AGPL-3.0-only）
 
-本项目的源代码以 GNU Affero General Public License v3.0（AGPL-3.0）发布，
-全文见仓库根目录的 LICENSE 文件。
+模型（InsightFace v0.7 release，非商用研究用途；来源与 SHA-256 见 models/SOURCES.md）
+- det_10g.onnx   SCRFD-10G   sha256 5838f7fe053675b1c7a08b633df49e7af5495cee0493c7dcf6697200b85b5b91
+- w600k_r50.onnx ArcFace R50 sha256 4c06341c33c2ca1f86781dab0e829f88ad5b64be9fba56e56bc9ebdefc619e43
+- det_500m.onnx  SCRFD-500M  sha256 5e4447f50245bbd7966bd6c0fa52938c61474a04ec7def48753668a9d8b4ea3a
+- w600k_mbf.onnx ArcFace MBF sha256 9cc6e4a75f0e2bf0b1aed94578f144d15175f357bdc05e815e5c4a02b319eb4f
+来源：https://github.com/deepinsight/insightface/releases/download/v0.7/{buffalo_l.zip,buffalo_sc.zip}
+许可：InsightFace 代码 MIT；预训练模型仅限非商业研究用途。本项目不商用。
 
---------------------------------------------------------------------------
-第三方组件与模型权重
---------------------------------------------------------------------------
+运行时
+- ONNX Runtime 1.31.0（MIT），由运行环境提供：放到 exe 同目录或用 `ORT_DYLIB_PATH` 指定；通过 ort 2.0.0-rc.15 (MIT OR Apache-2.0) load-dynamic 加载
 
-本项目**不使用**「第三方模型即我的代码」这种模糊说法，下面逐项列清来源与许可。
-其中 Ultralytics YOLOv8 与本项目主许可证同为 AGPL-3.0，因此不存在许可冲突；
-若你打算闭源商用，需要自行取得 Ultralytics 的商业授权，或替换检测模型。
-
-1. YOLOv8n（人体检测）
-   文件：models/yolov8n.onnx、models/yolov8n.pt
-   来源：Ultralytics YOLOv8（https://github.com/ultralytics/ultralytics）
-   许可：AGPL-3.0
-   说明：onnx 由 yolov8n.pt 导出，推理时用 OpenCV 的 cv2.dnn，
-         不依赖 ultralytics / torch 运行时。
-
-2. YuNet 人脸检测
-   文件：models/face_detection_yunet_2023mar.onnx
-   来源：OpenCV Zoo（https://github.com/opencv/opencv_zoo）
-   许可：MIT
-
-3. SFace 人脸识别
-   文件：models/face_recognition_sface_2021dec.onnx
-   来源：OpenCV Zoo（同上），原始模型出自 Zhong Yaoyao 等人的 SFace 工作
-   许可：MIT
-
-4. Python 运行时（仅在分发包 runtime/ 中出现，不随仓库分发）
-   Python 3.13，PSF License。
-   分发包内还包含 opencv-python、numpy、requests、PyYAML、sounddevice、
-   pyttsx3、psutil、pywin32 等 wheel，各自许可见其 METADATA。
-
-5. ffmpeg（仅在分发包 tools/ 中出现，不随仓库分发）
-   gyan.dev essentials build，GPL/LGPL 组合，具体以该 build 的 LICENSE 为准。
-
---------------------------------------------------------------------------
-关于 AGPL 与网络服务
---------------------------------------------------------------------------
-
-AGPL-3.0 第 13 条要求：如果你修改本程序并通过网络提供服务，必须向使用者
-提供对应的完整源代码。本项目本身是本地运行的监控程序，但相册功能会通过
-HTTP 暴露到局域网；如果你在修改版中把它开放到公网，请注意这一条的义务。
+Rust 依赖（均为 MIT / Apache-2.0 类许可）
+- ort / ort-sys 2.0.0-rc.15 · image 0.25 · serde / serde_json / serde_yaml 0.9 · rusqlite 0.32 (bundled SQLite, public domain)

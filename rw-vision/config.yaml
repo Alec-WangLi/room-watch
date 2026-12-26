@@ -1,0 +1,44 @@
+vision:
+  models:
+    det: models/det_10g.onnx
+    rec: models/w600k_r50.onnx
+    lite_det: models/det_500m.onnx
+    lite_rec: models/w600k_mbf.onnx
+    tier: auto
+  detect:
+    score_thresh: 0.40
+    nms_iou: 0.40
+    input_size: 640
+  low_light:
+    enabled: true
+    target_luma: 0.45
+    clahe_clip: 2.0
+    max_gain: 3.0
+    denoise: true
+    sharpen: false
+  quality:
+    min_det: 0.65
+    min_face_px: 48
+    min_blur: 80
+    luma: [0.18, 0.90]
+    yaw: 40
+    pitch: 30
+  thresholds:
+    high: 0.42
+    low: 0.30
+    cluster: 0.50
+  multi_frame:
+    window_ms: 2500
+    top_k: 3
+  stranger:
+    prompt_after_hits: 3
+    hit_dedup_seconds: 30
+  # P1.5 新增（全部可省略；省略时按默认自动策略）
+  perf:
+    intra_threads: 0        # ORT intra-op 线程；0 = 自动（逻辑核数，上限 16）
+    det_intra_threads: 0    # 检测器单独覆盖；0 = 跟随 intra_threads
+    rec_intra_threads: 0    # 识别器单独覆盖；0 = 跟随 intra_threads
+    inter_threads: 0        # ORT inter-op 线程；0 = 自动（1）
+    spin: false             # 是否允许 ORT 线程空闲自旋
+    parallel_execution: false
+    prepare_threads: 0      # prepare 的 rayon 线程；0 = 自动

@@ -12,7 +12,9 @@
 
 # ---------- 源码与文本统一 LF ----------
 # 统一成 LF，避免同一次提交里混进整文件的 CRLF→LF 噪音 diff。
-*.py text eol=lf
+*.rs text eol=lf
+*.toml text eol=lf
+*.ts text eol=lf
 *.md text eol=lf
 *.yaml text eol=lf
 *.yml text eol=lf
@@ -23,8 +25,10 @@
 *.js text eol=lf
 .gitignore text eol=lf
 .gitattributes text eol=lf
-# 仓库根的 bash 入口没有扩展名，单独规定 LF（CRLF 会让 shebang 失效）
-rw text eol=lf
+# NSIS 安装脚本：UTF-8 带 BOM + LF（makensis 依赖 BOM 识别中文），只做换行归一，不动 BOM
+*.nsi text eol=lf
+# Cargo.lock 由 cargo 生成，固定 LF 避免无意义 diff
+*.lock text eol=lf
 
 # ---------- Git 钩子脚本必须 LF ----------
 # pre-commit 由 Git for Windows 交给 sh 执行，CRLF 的 shebang 行会让 sh 找不到解释器。
@@ -37,6 +41,7 @@ rw text eol=lf
 *.jpg binary
 *.jpeg binary
 *.png binary
+*.ico binary
 *.gif binary
 *.mp4 binary
 *.mov binary
@@ -49,3 +54,5 @@ rw text eol=lf
 *.db binary
 *.pdf binary
 *.zip binary
+*.exe binary
+*.dll binary

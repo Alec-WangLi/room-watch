@@ -1,0 +1,25 @@
+[package]
+name = "rw-agent"
+version = "0.1.0"
+edition = "2021"
+license = "AGPL-3.0-only"
+description = "room-watch agent: watcher main loop (media -> vision -> core -> notify), guardian, status/control CLI"
+
+[lib]
+name = "rw_agent"
+path = "src/lib.rs"
+
+[[bin]]
+name = "rw-agent-cli"
+path = "src/bin/rw-agent-cli.rs"
+
+[dependencies]
+rw-core = { path = "../rw-core" }
+rw-media = { path = "../rw-media" }
+rw-vision = { path = "../rw-vision" }
+rw-aux = { path = "../rw-aux" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_yaml = "0.9"
+ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "load-dynamic", "api-31"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
