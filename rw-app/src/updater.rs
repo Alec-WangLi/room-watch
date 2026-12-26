@@ -18,6 +18,8 @@ use crate::AppState;
 
 pub const REPO: &str = "Alec-WangLi/room-watch";
 pub const LATEST_API_URL: &str = "https://api.github.com/repos/Alec-WangLi/room-watch/releases/latest";
+/// 匿名 GitHub API 限流（60 次/小时/IP）时的备用源：公开 Atom feed（不限流）。
+pub const RELEASES_ATOM_URL: &str = "https://github.com/Alec-WangLi/room-watch/releases.atom";
 pub const RELEASE_DOWNLOAD_PREFIX: &str = "https://github.com/Alec-WangLi/room-watch/releases/download/";
 pub const NOTES_MAX_CHARS: usize = 4000;
 const CHUNK_SIZE: usize = 64 * 1024;
@@ -323,36 +325,183 @@ pub fn parse_release_json(v: &serde_json::Value, current_version: &str) -> Resul
     })
 }
 
-/// 同步检查最新版本（connect / global 超时 ≤20s）。
+fn xml_unescape(s: &str) -> String {
+    s.replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&apos;", "'")
+        .replace("&nbsp;", " ")
+        .replace("&amp;", "&")
+}
+
+fn strip_html_to_text(html: &str) -> String {
+    // 先把实体反转义（&lt;h2&gt; -> <h2>），再把常见块级标签换成换行，去掉所有标签，最后再反转义一次正文实体。
+    let decoded_once = xml_unescape(html);
+    let lower = decoded_once.to_ascii_lowercase();
+    let mut with_breaks = String::with_capacity(decoded_once.len());
+    let mut i = 0usize;
+    while i < decoded_once.len() {
+        if lower[i..].starts_with("<br") || lower[i..].starts_with("</p") || lower[i..].starts_with("</li") || lower[i..].starts_with("</h") || lower[i..].starts_with("<tr") {
+            if let Some(end) = decoded_once[i..].find('>') {
+                with_breaks.push('\n');
+                i += end + 1;
+                continue;
+            }
+        }
+        let ch = decoded_once[i..].chars().next().unwrap();
+        with_breaks.push(ch);
+        i += ch.len_utf8();
+    }
+    let mut out = String::with_capacity(with_breaks.len());
+    let mut in_tag = false;
+    for ch in with_breaks.chars() {
+        match ch {
+            '<' => in_tag = true,
+            '>' => in_tag = false,
+            _ if !in_tag => out.push(ch),
+            _ => {}
+        }
+    }
+    let decoded = xml_unescape(&out);
+    // 压缩多余空行并逐行 trim。
+    let mut lines: Vec<String> = Vec::new();
+    for line in decoded.lines() {
+        let t = line.trim();
+        if t.is_empty() {
+            if lines.last().map(|l| !l.is_empty()).unwrap_or(false) {
+                lines.push(String::new());
+            }
+        } else {
+            lines.push(t.to_string());
+        }
+    }
+    while lines.last().map(|l| l.is_empty()).unwrap_or(false) {
+        lines.pop();
+    }
+    lines.join("\n")
+}
+
+fn extract_between<'a>(s: &'a str, open: &str, close: &str) -> Option<&'a str> {
+    let start = s.find(open)? + open.len();
+    let end = s[start..].find(close)? + start;
+    Some(&s[start..end])
+}
+
+/// 纯解析：GitHub Releases Atom feed → `UpdateInfo`（API 限流时的备用源）。
+/// 跳过 tag 含 `-` 的预发布版本；资产名/下载地址按本仓库命名约定构造。
+pub fn parse_atom_feed(xml: &str, current_version: &str) -> Result<UpdateInfo, String> {
+    let mut rest = xml;
+    while let Some(e0) = rest.find("<entry") {
+        let after = &rest[e0..];
+        let entry_end = match after.find("</entry>") {
+            Some(i) => i + "</entry>".len(),
+            None => break,
+        };
+        let entry = &after[..entry_end];
+        rest = &after[entry_end..];
+
+        let id_raw = extract_between(entry, "<id>", "</id>").unwrap_or("").trim();
+        let tag_from_id = id_raw.rsplit('/').next().unwrap_or("").trim();
+        let link_href = entry
+            .find("<link")
+            .and_then(|i| extract_between(&entry[i..], "href=\"", "\""))
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let tag_from_link = link_href.rsplit("/tag/").next().filter(|_| link_href.contains("/tag/")).unwrap_or("");
+        let tag = if tag_from_id.starts_with(['v', 'V']) || tag_from_id.chars().next().map(|c| c.is_ascii_digit()).unwrap_or(false) {
+            tag_from_id.to_string()
+        } else {
+            tag_from_link.to_string()
+        };
+        let tag = tag.trim().trim_start_matches(['v', 'V']);
+        if tag.is_empty() || tag.contains('-') || parse_version(tag).is_none() {
+            continue; // 预发布/非法条目跳过
+        }
+        let latest_version = tag.to_string();
+        let title_raw = extract_between(entry, "<title>", "</title>").unwrap_or("").trim();
+        let title = xml_unescape(title_raw);
+        let updated = extract_between(entry, "<updated>", "</updated>").unwrap_or("").trim().to_string();
+        let content_html = extract_between(entry, "<content", "</content>")
+            .and_then(|s| s.find('>').map(|i| &s[i + 1..]))
+            .unwrap_or("");
+        let notes = crate::truncate_chars(strip_html_to_text(content_html).trim(), NOTES_MAX_CHARS);
+        let asset_name = format!("room-watch-{latest_version}-setup.exe");
+        let asset_url = format!("{RELEASE_DOWNLOAD_PREFIX}v{latest_version}/{asset_name}");
+        let html_url = if link_href.starts_with("https://github.com/") {
+            link_href
+        } else {
+            format!("https://github.com/Alec-WangLi/room-watch/releases/tag/v{latest_version}")
+        };
+        return Ok(UpdateInfo {
+            current_version: current_version.trim().to_string(),
+            has_update: is_newer(&latest_version, current_version),
+            release_name: if title.is_empty() { format!("room-watch {latest_version}") } else { title },
+            notes,
+            published_at: updated,
+            html_url,
+            asset_name,
+            asset_size: 0,
+            asset_url,
+            latest_version,
+        });
+    }
+    Err("发布源未包含可用版本".into())
+}
+
+fn check_update_atom_blocking(current_version: &str) -> Result<UpdateInfo, String> {
+    let ag = agent(Some(Duration::from_secs(20)), Some(Duration::from_secs(10)));
+    let mut req = ag.get(RELEASES_ATOM_URL).header("Accept", "application/atom+xml");
+    req = req.header("User-Agent", format!("room-watch/{current_version}"));
+    let mut resp = req.call().map_err(|e| format!("备用源网络错误：{e}"))?;
+    let status = resp.status().as_u16();
+    let body = resp.body_mut().read_to_string().map_err(|e| format!("备用源读取失败：{e}"))?;
+    if status != 200 {
+        return Err(format!("备用源 HTTP {status}"));
+    }
+    parse_atom_feed(&body, current_version)
+}
+
+/// 同步检查最新版本（connect / global 超时 ≤20s）；API 失败（限流/网络）时回退 releases.atom。
 pub fn check_update_blocking(current_version: &str) -> Result<UpdateInfo, String> {
     guard(|| {
-        let ag = agent(Some(Duration::from_secs(20)), Some(Duration::from_secs(10)));
-        let mut req = ag.get(LATEST_API_URL);
-        for (k, v) in api_headers(current_version) {
-            req = req.header(k, v);
-        }
-        let mut resp = req.call().map_err(|e| format!("检查更新失败（网络错误）：{e}"))?;
-        let status = resp.status().as_u16();
-        let body = resp
-            .body_mut()
-            .read_to_string()
-            .map_err(|e| format!("检查更新失败（读取响应失败）：{e}"))?;
-        match status {
-            200 => {
-                let v: serde_json::Value =
-                    serde_json::from_str(&body).map_err(|e| format!("发布信息解析失败：{e}"))?;
-                parse_release_json(&v, current_version)
+        let api_result = (|| -> Result<UpdateInfo, String> {
+            let ag = agent(Some(Duration::from_secs(20)), Some(Duration::from_secs(10)));
+            let mut req = ag.get(LATEST_API_URL);
+            for (k, v) in api_headers(current_version) {
+                req = req.header(k, v);
             }
-            404 => Err("未找到发布版本".into()),
-            403 | 429 => Err(format!(
-                "GitHub API 限流或网络受限（HTTP {status}），请稍后再试"
-            )),
-            s if (200..300).contains(&s) => {
-                let v: serde_json::Value =
-                    serde_json::from_str(&body).map_err(|e| format!("发布信息解析失败：{e}"))?;
-                parse_release_json(&v, current_version)
+            let mut resp = req.call().map_err(|e| format!("检查更新失败（网络错误）：{e}"))?;
+            let status = resp.status().as_u16();
+            let body = resp
+                .body_mut()
+                .read_to_string()
+                .map_err(|e| format!("检查更新失败（读取响应失败）：{e}"))?;
+            match status {
+                200 => {
+                    let v: serde_json::Value =
+                        serde_json::from_str(&body).map_err(|e| format!("发布信息解析失败：{e}"))?;
+                    parse_release_json(&v, current_version)
+                }
+                404 => Err("未找到发布版本".into()),
+                403 | 429 => Err(format!(
+                    "GitHub API 限流或网络受限（HTTP {status}），请稍后再试"
+                )),
+                s if (200..300).contains(&s) => {
+                    let v: serde_json::Value =
+                        serde_json::from_str(&body).map_err(|e| format!("发布信息解析失败：{e}"))?;
+                    parse_release_json(&v, current_version)
+                }
+                s => Err(format!("检查更新失败（HTTP {s}）")),
             }
-            s => Err(format!("检查更新失败（HTTP {s}）")),
+        })();
+        match api_result {
+            Ok(info) => Ok(info),
+            Err(api_err) => match check_update_atom_blocking(current_version) {
+                Ok(info) => Ok(info),
+                Err(atom_err) => Err(format!("{api_err}；备用源也失败：{atom_err}")),
+            },
         }
     })
 }
@@ -619,5 +768,47 @@ mod tests {
         assert!(err.contains("不存在") || err.contains("文件"), "{err}");
         assert!(!relaunch_marker_path(&tmp).exists(), "失败不写 marker");
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn parse_atom_feed_picks_latest_non_prerelease_and_builds_asset() {
+        let xml = r#"<?xml version="1.0" encoding="utf-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <entry>
+    <id>tag:github.com,2008:Repository/1/v0.3.0</id>
+    <updated>2026-12-27T00:00:00Z</updated>
+    <link rel="alternate" type="text/html" href="https://github.com/Alec-WangLi/room-watch/releases/tag/v0.3.0"/>
+    <title>v0.3.0 &amp; 修复</title>
+    <content type="html">&lt;h2&gt;本次更新&lt;/h2&gt;&lt;p&gt;新增&lt;/p&gt;&lt;ul&gt;&lt;li&gt;条目A&lt;/li&gt;&lt;/ul&gt; &amp; 说明</content>
+  </entry>
+  <entry>
+    <id>tag:github.com,2008:Repository/1/v0.2.0</id>
+    <title>v0.2.0</title>
+  </entry>
+</feed>"#;
+        let info = parse_atom_feed(xml, "0.2.6").unwrap();
+        assert_eq!(info.latest_version, "0.3.0");
+        assert!(info.has_update);
+        assert_eq!(info.release_name, "v0.3.0 & 修复");
+        assert_eq!(info.asset_name, "room-watch-0.3.0-setup.exe");
+        assert_eq!(info.asset_url, "https://github.com/Alec-WangLi/room-watch/releases/download/v0.3.0/room-watch-0.3.0-setup.exe");
+        assert_eq!(info.html_url, "https://github.com/Alec-WangLi/room-watch/releases/tag/v0.3.0");
+        assert_eq!(info.published_at, "2026-12-27T00:00:00Z");
+        assert!(info.notes.contains("本次更新") && info.notes.contains("条目A") && info.notes.contains("& 说明"), "{}", info.notes);
+        assert!(!info.notes.contains("<"), "{}", info.notes);
+        let same = parse_atom_feed(xml, "0.3.0").unwrap();
+        assert!(!same.has_update);
+        assert!(parse_atom_feed("<feed></feed>", "0.2.6").is_err());
+    }
+
+    #[test]
+    fn parse_atom_feed_skips_prerelease_entries() {
+        let xml = r#"<feed>
+  <entry><id>tag:github.com,2008:Repository/1/v0.9.0-beta</id><title>beta</title></entry>
+  <entry><id>tag:github.com,2008:Repository/1/v0.2.7</id><title>v0.2.7</title></entry>
+</feed>"#;
+        let info = parse_atom_feed(xml, "0.2.6").unwrap();
+        assert_eq!(info.latest_version, "0.2.7");
+        assert_eq!(info.html_url, "https://github.com/Alec-WangLi/room-watch/releases/tag/v0.2.7");
     }
 }
