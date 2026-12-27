@@ -2,7 +2,7 @@
 //!
 //! - 任务名固定 `room-watch-watchdog`，HKCU 级（`InteractiveToken` + `LeastPrivilege`，不需管理员）；
 //! - 通过 `schtasks.exe /Create /TN <task> /XML <file> /F` 注册，XML 为 UTF-16LE + BOM 的临时文件；
-//! - 触发器 `<LogonTrigger>` + 无限重复 `PT5M`（不写 Duration）；动作由调用方传入的 `--command`
+//! - 触发器 `<LogonTrigger>`（登录即跑一次）+ `<TimeTrigger>`（固定过去 StartBoundary，注册后立即生效，每 `PT5M` 无限重复、不写 Duration）；动作由调用方传入的 `--command`
 //!   字符串按“引号/首个空格”拆成 exe + args（rw-aux 只负责原样拆分）；
 //! - 失败不 panic：注册失败由调用方降级（Run 仍 ok，仅 `watchdog_enabled=false`）。
 use std::fs;
@@ -112,11 +112,15 @@ pub fn task_xml(task_name: &str, user: &str, command: &str) -> Result<String, St
     <LogonTrigger>\n\
       <Enabled>true</Enabled>\n\
       <UserId>{user_x}</UserId>\n\
+    </LogonTrigger>\n\
+    <TimeTrigger>\n\
+      <Enabled>true</Enabled>\n\
+      <StartBoundary>2026-01-01T00:00:00</StartBoundary>\n\
       <Repetition>\n\
         <Interval>{WATCHDOG_INTERVAL}</Interval>\n\
         <StopAtDurationEnd>false</StopAtDurationEnd>\n\
       </Repetition>\n\
-    </LogonTrigger>\n\
+    </TimeTrigger>\n\
   </Triggers>\n\
   <Principals>\n\
     <Principal id=\"Author\">\n\
@@ -280,6 +284,8 @@ mod tests {
         .unwrap();
         for needle in [
             "<LogonTrigger>",
+            "<TimeTrigger>",
+            "<StartBoundary>2026-01-01T00:00:00</StartBoundary>",
             r"<UserId>PC\alice</UserId>",
             "<Repetition>",
             "<Interval>PT5M</Interval>",
@@ -299,6 +305,14 @@ mod tests {
             assert!(xml.contains(needle), "XML 缺少 {needle}\n{xml}");
         }
         assert!(!xml.contains("<Duration>"), "不写 Duration = 无限重复\n{xml}");
+        let lt_start = xml.find("<LogonTrigger>").unwrap();
+        let lt_end = xml.find("</LogonTrigger>").unwrap() + "</LogonTrigger>".len();
+        let lt = &xml[lt_start..lt_end];
+        assert!(lt.contains("<UserId>") && !lt.contains("<Repetition>"), "LogonTrigger 仅登录跑一次不带重复\n{lt}");
+        assert_eq!(xml.matches("<Interval>PT5M</Interval>").count(), 1, "仅 TimeTrigger 携带 PT5M 重复\n{xml}");
+        let tt_start = xml.find("<TimeTrigger>").unwrap();
+        let tt_end = xml.find("</TimeTrigger>").unwrap();
+        assert!(tt_start > lt_end && tt_end > tt_start, "TimeTrigger 在 LogonTrigger 之后\n{xml}");
         assert!(xml.starts_with("<?xml version=\"1.0\" encoding=\"UTF-16\"?>"), "{xml}");
         assert!(xml.contains("xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\""), "{xml}");
     }

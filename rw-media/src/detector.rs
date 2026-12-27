@@ -293,6 +293,7 @@ impl YoloDetector {
 }
 
 /// 连续帧确认：连续 `trigger_frames` 帧命中 person 才算进入；中间断了重计。
+/// 同一次连续在场只触发一次；人离开（`has_person=false`）即清除 `triggered` 重新布防，配合 cooldown 实现「人走后再进可触发」。
 #[derive(Debug, Clone)]
 pub struct TriggerTracker {
     trigger_frames: usize,
@@ -305,10 +306,11 @@ impl TriggerTracker {
         Self { trigger_frames: trigger_frames.max(1), streak: 0, triggered: false }
     }
 
-    /// 返回 true 表示本次 observe 正好完成确认触发（只触发一次；reset 后可再次触发）。
+    /// 返回 true 表示本次 observe 正好完成确认触发（同一次连续在场只触发一次；人离开 observe(false) 或 reset 后可再次触发）。
     pub fn observe(&mut self, has_person: bool) -> bool {
         if !has_person {
             self.streak = 0;
+            self.triggered = false;
             return false;
         }
         self.streak += 1;
@@ -417,6 +419,39 @@ mod tests {
         assert!(!t.observe(true));
         assert!(t.triggered());
         t.reset();
+        assert!(!t.observe(true));
+        assert!(!t.observe(true));
+        assert!(t.observe(true));
+    }
+
+    #[test]
+    fn trigger_rearms_after_person_leaves_even_after_cooldown_suppressed_entry() {
+        let mut t = TriggerTracker::new(3);
+        // 首次触发（watcher 收到 entered 后会 reset）
+        assert!(!t.observe(true));
+        assert!(!t.observe(true));
+        assert!(t.observe(true));
+        assert!(t.triggered());
+        t.reset();
+
+        // 冷却期内人未走又连续 3 帧命中：tracker 内部 entered 再次置位，但 cooldown 拦截不 reset
+        assert!(!t.observe(true));
+        assert!(!t.observe(true));
+        assert!(t.observe(true), "第 3 帧 tracker 内部会置 triggered");
+        assert!(t.triggered(), "cooldown 拦截时 triggered 保持 true");
+
+        // 随后人离开至少 1 帧 → 必须解除 triggered 重新布防
+        assert!(!t.observe(false));
+        assert!(!t.triggered(), "人离开 observe(false) 应清除 triggered 防自锁");
+
+        // 再次进入连续 3 帧 → 必须重新返回 true（人走后再进可触发）
+        assert!(!t.observe(true));
+        assert!(!t.observe(true));
+        assert!(t.observe(true), "人离开再进入后连续 3 帧必须重新触发");
+
+        // 人一直在场不重复触发，直到下一次离开
+        assert!(!t.observe(true));
+        assert!(!t.observe(false));
         assert!(!t.observe(true));
         assert!(!t.observe(true));
         assert!(t.observe(true));

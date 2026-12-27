@@ -57,6 +57,51 @@ pub fn next_consecutive_failures(prev: u32, uptime_seconds: f64, healthy_seconds
     }
 }
 
+pub const MIN_STALE_THRESHOLD_SECONDS: u64 = 60;
+pub const STALL_CONFIRM_INTERVAL_MS: i64 = 5_000;
+
+/// 纯函数：距上次假死确认是否已满确认间隔（None 表示尚未做过首轮确认）。
+pub fn stall_check_due(last_check_ms: Option<i64>, now_ms: i64, interval_ms: i64) -> bool {
+    match last_check_ms {
+        Some(last) => now_ms.saturating_sub(last) >= interval_ms,
+        None => false,
+    }
+}
+
+/// 单次采样是否疑似子进程假死（status 入参为 `(pid, state, heartbeat_ms, started_ms)`）。
+/// 仅当 `status` 存在、`pid == child_pid` 且 `state == "running"` 时按心跳距今是否超阈值（下限 60s）判定；
+/// `status=None`（摄像头打不开/退避重连期间不写 status）、pid 不匹配、state 非 running 一律不误判假死。
+pub fn child_stall_suspected(
+    child_pid: u32,
+    status: Option<(u32, &str, i64, i64)>,
+    now_ms: i64,
+    stale_after_seconds: u64,
+) -> bool {
+    let threshold_ms = stale_after_seconds.max(MIN_STALE_THRESHOLD_SECONDS) as i64 * 1000;
+    match status {
+        Some((pid, state, heartbeat_ms, _)) if pid == child_pid && state == "running" => {
+            now_ms.saturating_sub(heartbeat_ms) > threshold_ms
+        }
+        _ => false,
+    }
+}
+
+/// 纯函数：按连续确认语义更新 `(stall_hits, should_kill)`；非疑似样本清零连续计数。
+pub fn next_stall_confirmation(
+    prev_hits: u32,
+    child_pid: u32,
+    status: Option<(u32, &str, i64, i64)>,
+    now_ms: i64,
+    stale_after_seconds: u64,
+    confirmations_required: u32,
+) -> (u32, bool) {
+    if !child_stall_suspected(child_pid, status, now_ms, stale_after_seconds) {
+        return (0, false);
+    }
+    let hits = prev_hits.saturating_add(1);
+    (hits, hits >= confirmations_required.max(1))
+}
+
 pub fn append_history(root: &Path, event: &serde_json::Value) {
     let p = guardian_history_path(root);
     if let Some(d) = p.parent() {
@@ -200,6 +245,19 @@ pub fn run_guard(opts: &GuardOptions) -> ExitOutcome {
     let _ = fs::create_dir_all(&logs);
     let logger = Logger::new(logs.join("guardian.log"), watcher::LOG_MAX_BYTES);
 
+    // 单实例保护：写 guardian.pid / desired 之前先抢 guard 命名互斥体（句柄保持到 run_guard 返回）。
+    // 抢锁失败直接返回 already_running：不写 desired=false、不覆盖也不注册清理胜者 guardian.pid。
+    let guard_mutex_name = watcher::role_mutex_name("guard", root);
+    let _guard_mutex = watcher::acquire_named_mutex(&guard_mutex_name);
+    if !_guard_mutex.acquired() {
+        logger.warn(&format!("guardian 互斥体已被占用 ({guard_mutex_name})，已有 guardian 在运行，退出"));
+        return ExitOutcome {
+            code: 0,
+            reason: "already_running".into(),
+            detail: Some(format!("guardian mutex held: {guard_mutex_name}")),
+        };
+    }
+
     // guardian pid 文件：写入 + 退出时 best-effort 删除（cmd_start 幂等判重用）
     let my_pid = std::process::id();
     if let Err(e) = watcher::write_guardian_pid(root, my_pid) {
@@ -242,6 +300,14 @@ fn run_guard_loop(opts: &GuardOptions, logger: &Logger) -> ExitOutcome {
         .unwrap_or_default();
     let _heartbeat_runner = maybe_start_heartbeat(root.to_path_buf(), hb_cfg, logger.clone());
     let healthy_seconds = 60.0;
+    let stale_after = settings.as_ref().map(|s| s.stale_after_seconds).unwrap_or(120);
+    let stall_confirmations = settings
+        .as_ref()
+        .and_then(|s| s.app.guardian.as_ref())
+        .and_then(|g| g.get("stall_confirmations"))
+        .and_then(|v| v.as_u64())
+        .unwrap_or(2)
+        .max(1) as u32;
     let mut consecutive: u32 = 0;
     let mut restarts: u64 = 0;
 
@@ -272,7 +338,75 @@ fn run_guard_loop(opts: &GuardOptions, logger: &Logger) -> ExitOutcome {
         append_history(root, &json!({"at_ms": started_ms, "event": "spawn", "pid": cpid, "restarts": restarts}));
         logger.info(&format!("guardian spawn watch pid={cpid} restarts={restarts}"));
 
-        let wait_res = child.wait();
+        // 非阻塞轮询子进程：try_wait + 2s 短睡；周期检查 paused/stop（先给 watch 自行优雅退出窗口，
+        // 超 5s 仍未退出再 kill），并基于子进程自己的 status.json 心跳做连续假死确认后强杀重启。
+        // 注意：guardian 自身外部网络心跳在独立线程跑，绝不作为子进程健康依据。
+        const POLL_INTERVAL: Duration = Duration::from_secs(2);
+        const STOP_KILL_GRACE: Duration = Duration::from_secs(5);
+        let mut stop_seen_at: Option<Instant> = None;
+        let mut stall_hits: u32 = 0;
+        let mut last_stall_check_ms: Option<i64> = None;
+        let mut stalled_kill = false;
+        let wait_res: std::io::Result<std::process::ExitStatus> = loop {
+            match child.try_wait() {
+                Ok(Some(st)) => break Ok(st),
+                Ok(None) => {}
+                Err(e) => break Err(e),
+            }
+            let paused_now = is_paused(root);
+            let stop_now = stop_requested(root);
+            if paused_now || stop_now {
+                stall_hits = 0;
+                let since = stop_seen_at.get_or_insert_with(Instant::now);
+                if since.elapsed() >= STOP_KILL_GRACE {
+                    logger.warn(&format!("guardian 子进程 pid={cpid} 停止/暂停后超 {STOP_KILL_GRACE:?} 未退出，强杀"));
+                    let _ = child.kill();
+                    break child.wait();
+                }
+            } else {
+                stop_seen_at = None;
+                let status = watcher::read_status(&watcher::status_path(root));
+                let st_tuple = status.as_ref().map(|s| (s.pid, s.state.as_str(), s.heartbeat_ms, s.started_ms));
+                let now_ms = rw_core::now_ms();
+                let uptime_s = t0.elapsed().as_secs_f64();
+                let mut do_kill = false;
+                if stall_check_due(last_stall_check_ms, now_ms, STALL_CONFIRM_INTERVAL_MS) {
+                    last_stall_check_ms = Some(now_ms);
+                    let (hits, kill_now) = next_stall_confirmation(
+                        stall_hits, cpid, st_tuple, now_ms, stale_after, stall_confirmations,
+                    );
+                    stall_hits = hits;
+                    do_kill = kill_now;
+                }
+                if do_kill {
+                    let stall_s = status
+                        .as_ref()
+                        .filter(|s| s.pid == cpid && s.heartbeat_ms > 0)
+                        .map(|s| now_ms.saturating_sub(s.heartbeat_ms).max(0) as f64 / 1000.0)
+                        .unwrap_or(uptime_s);
+                    let stall_rounded = (stall_s * 10.0).round() / 10.0;
+                    logger.warn(&format!(
+                        "guardian 判定 watch 假死 pid={cpid} 心跳停滞 {stall_rounded:.1}s 连续确认 {stall_hits}/{stall_confirmations} 次，强杀重启"
+                    ));
+                    append_history(
+                        root,
+                        &json!({
+                            "at_ms": now_ms,
+                            "event": "stalled_kill",
+                            "pid": cpid,
+                            "stall_seconds": stall_rounded,
+                            "confirmations": stall_hits,
+                            "restarts": restarts,
+                        }),
+                    );
+                    let _ = child.kill();
+                    let wr = child.wait();
+                    stalled_kill = true;
+                    break wr;
+                }
+            }
+            thread::sleep(POLL_INTERVAL);
+        };
         let uptime = t0.elapsed().as_secs_f64();
         let process_code = match &wait_res {
             Ok(st) => st.code().unwrap_or(-1),
@@ -283,9 +417,13 @@ fn run_guard_loop(opts: &GuardOptions, logger: &Logger) -> ExitOutcome {
         }
         let exit_file = read_last_exit(&watcher::last_exit_path(root))
             .filter(|e| e.at_ms >= started_ms - 1000);
-        let (reason, code) = match &exit_file {
-            Some(e) => (e.reason.clone(), e.code),
-            None => ("crash".to_string(), process_code),
+        let (reason, code) = if stalled_kill {
+            ("stalled".to_string(), if process_code != 0 { process_code } else { 1 })
+        } else {
+            match &exit_file {
+                Some(e) => (e.reason.clone(), e.code),
+                None => ("crash".to_string(), process_code),
+            }
         };
         append_history(
             root,
@@ -454,5 +592,86 @@ mod tests {
         assert_eq!(out.code, 0);
         assert!(!watcher::read_desired(&root), "Stop(paused) → desired=false");
         assert!(watcher::read_guardian_pid(&root).is_none(), "退出应删 guardian.pid");
+    }
+
+    #[test]
+    fn already_running_and_stalled_exit_actions_restart_not_stop() {
+        let a = decide_guardian_action("already_running", 4, false, false, 1, 2.0, 60.0);
+        assert!(matches!(a, GuardianAction::Restart { .. }), "watch 互斥冲突必须 Restart 带退避: {a:?}");
+        let b = decide_guardian_action("stalled", 1, false, false, 1, 2.0, 60.0);
+        assert!(matches!(b, GuardianAction::Restart { .. }), "stalled 强杀必须 Restart 而非 Stop: {b:?}");
+        assert_ne!(ExitOutcome { code: 1, reason: "stalled".into(), detail: None }.reason, "graceful");
+    }
+
+    #[test]
+    fn child_stall_detection_rules_strict_status_match() {
+        let now = 10_000_000i64;
+        let hb_fresh = now - 5_000;
+        // 心跳新鲜 → 不疑似
+        assert!(!child_stall_suspected(42, Some((42, "running", hb_fresh, now - 200_000)), now, 120));
+        // 阈值内（刚好等于阈值 120s）不疑似，超过 1ms 才疑似
+        assert!(!child_stall_suspected(42, Some((42, "running", now - 120_000, 1)), now, 120));
+        assert!(child_stall_suspected(42, Some((42, "running", now - 120_001, 1)), now, 120));
+        // 阈值下限钳制 60s：配置 5s 时心跳距今 59s 不疑似，61s 疑似
+        assert!(!child_stall_suspected(42, Some((42, "running", now - 59_000, 1)), now, 5));
+        assert!(child_stall_suspected(42, Some((42, "running", now - 61_000, 1)), now, 5));
+        // status=None（摄像头打不开/重连中根本不写 status）即便 uptime=3600s 也不疑似
+        assert!(!child_stall_suspected(42, None, now, 120));
+        // st.pid != child_pid 且 status 心跳过期，即便 uptime=3600s 也不疑似
+        assert!(!child_stall_suspected(42, Some((999, "running", now - 999_000, 1)), now, 120));
+        assert!(!child_stall_suspected(42, Some((999, "running", hb_fresh, now - 10_000)), now, 120));
+        // state != running（restarting / stopped / error）一律不疑似
+        for st in ["restarting", "stopped", "error"] {
+            assert!(!child_stall_suspected(42, Some((42, st, now - 999_000, 1)), now, 120), "state={st}");
+        }
+    }
+
+    #[test]
+    fn stall_confirmation_counter_requires_consecutive_hits() {
+        let now = 10_000_000i64;
+        let stale_st = || Some((42, "running", now - 300_000, 1));
+        let (h1, k1) = next_stall_confirmation(0, 42, stale_st(), now, 120, 2);
+        assert_eq!((h1, k1), (1, false), "第 1 次确认只计数不强杀");
+        let (h2, k2) = next_stall_confirmation(h1, 42, Some((42, "running", now - 302_000, 1)), now, 120, 2);
+        assert_eq!((h2, k2), (2, true), "连续第 2 次确认才强杀");
+        let fresh = Some((42, "running", now - 1_000, 1));
+        assert_eq!(next_stall_confirmation(h1, 42, fresh, now, 120, 2), (0, false));
+        assert_eq!(next_stall_confirmation(h1, 42, None, now, 120, 2), (0, false), "status=None 清零计数");
+    }
+
+    #[test]
+    fn stall_confirm_interval_not_every_poll() {
+        assert_eq!(STALL_CONFIRM_INTERVAL_MS, 5_000);
+        // 首次未检查过不立即判（满间隔后首次确认）
+        assert!(!stall_check_due(None, 10_000, STALL_CONFIRM_INTERVAL_MS));
+        // 2s 轮询间隔到时仍未满 5s → 不重复确认
+        assert!(!stall_check_due(Some(10_000), 12_000, STALL_CONFIRM_INTERVAL_MS));
+        assert!(!stall_check_due(Some(10_000), 14_999, STALL_CONFIRM_INTERVAL_MS));
+        assert!(stall_check_due(Some(10_000), 15_000, STALL_CONFIRM_INTERVAL_MS));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn run_guard_duplicate_instance_does_not_clobber_pid_or_desired() {
+        let root = temp_root("guard-mutex-dup");
+        let name = watcher::role_mutex_name("guard", &root);
+        let _held = watcher::acquire_named_mutex(&name);
+        assert!(_held.acquired());
+        watcher::write_desired(&root, true).unwrap();
+        watcher::write_guardian_pid(&root, 777777).unwrap();
+        watcher::set_paused(&root).unwrap();
+        let opts = GuardOptions {
+            root: root.clone(),
+            config_path: root.join("config.yaml"),
+            dry_run: true,
+            source: None,
+            max_frames: None,
+            once: false,
+        };
+        let out = run_guard(&opts);
+        assert_eq!(out.reason, "already_running", "{out:?}");
+        assert_eq!(out.code, 0);
+        assert!(watcher::read_desired(&root), "重复 guard 绝不能写 desired=false");
+        assert_eq!(watcher::read_guardian_pid(&root), Some(777777), "重复 guard 绝不能覆盖/删除胜者 guardian.pid");
     }
 }

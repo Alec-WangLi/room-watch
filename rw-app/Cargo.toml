@@ -1,6 +1,6 @@
 [package]
 name = "rw-app"
-version = "0.2.9"
+version = "0.2.10"
 edition = "2021"
 description = "room-watch desktop shell (Tauri 2)"
 publish = false
@@ -15,7 +15,7 @@ custom-protocol = ["tauri/custom-protocol"]
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
-tauri = { version = "2", features = ["protocol-asset"] }
+tauri = { version = "2", features = ["protocol-asset", "tray-icon", "image-ico"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 rw-core = { path = "../rw-core" }

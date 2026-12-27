@@ -6,8 +6,12 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager, State};
 
 use rw_app::updater::{self, UpdateInfo, UpdateProgress};
@@ -15,14 +19,29 @@ use rw_app::{
     app_info_impl, autostart_status_impl, ensure_default_autostart, enroll_owner_impl,
     get_settings_impl, is_under, list_cameras_impl, list_captures_impl,
     list_people_impl, mark_person_impl, normalize_lexical, probe_camera_impl, run_status,
-    save_settings_impl, set_autostart_impl, single_instance_mutex_name, start_monitor_impl,
-    stop_monitor_impl, test_notify_impl, vision_summary_impl, AppInfo, AppState, AutostartResult,
+    save_settings_impl, set_autostart_impl, single_instance_event_name, single_instance_mutex_name,
+    start_monitor_if_desired_impl, start_monitor_impl, stop_monitor_impl, test_notify_impl,
+    tray_autostart_mode, vision_summary_impl, AppInfo, AppState, AutostartResult,
     CameraListResult, CaptureDay, ControlResult, EnrollOwnerResult, EventRow, MarkPersonReq,
     MarkResult, MaskedSettings, NotifyTestResult, PeoplePayload, ProbeCameraResult,
     SettingsPatch, StatusPayload, VisionSummary, EventFilter, list_events_filtered_impl,
     list_event_ids_impl, preview_delete_events_impl, delete_events_impl, get_storage_stats_impl,
     run_auto_cleanup_now_impl, DeletePreviewDto, DeleteSummaryDto, StorageStatsDto, CleanupRunDto,
 };
+
+/// 点 X 默认只隐藏到托盘；只有托盘「退出」、更新安装、自检退出才置 true 放行关闭。
+static ALLOW_EXIT: AtomicBool = AtomicBool::new(false);
+/// 持有托盘句柄到进程退出，避免引用计数归零移除托盘图标。
+static TRAY_ICON: OnceLock<TrayIcon> = OnceLock::new();
+/// 启动时 `start --if-desired` 后台线程句柄：退出并停止监控/安装更新前须先 join，避免晚到写入 desired 竞态。
+static START_MONITOR_THREAD: Mutex<Option<std::thread::JoinHandle<()>>> = Mutex::new(None);
+
+fn join_start_monitor_thread() {
+    let handle = START_MONITOR_THREAD.lock().ok().and_then(|mut slot| slot.take());
+    if let Some(h) = handle {
+        let _ = h.join();
+    }
+}
 
 fn now_ms() -> u128 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0)
@@ -455,6 +474,7 @@ fn ui_ready(payload: serde_json::Value, app: AppHandle) -> Result<String, String
         let handle = app.clone();
         std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(150));
+            ALLOW_EXIT.store(true, Ordering::SeqCst);
             handle.exit(0);
         });
     }
@@ -465,22 +485,39 @@ fn selftest_active() -> bool {
     std::env::var_os("RW_UI_SELFTEST").is_some() || std::env::args().any(|a| a == "--selftest")
 }
 
-/// 单实例：`Local\room-watch-app-<root hash>` 命名互斥体。已有实例 → 直接退出 0。
+/// 显示、还原并聚焦主窗口（托盘菜单 / 左键托盘 / 第二实例唤出共用）。
+fn show_main_window(app: &AppHandle) {
+    if let Some(win) = app.get_webview_window("main") {
+        if let Err(e) = win.show() {
+            eprintln!("room-watch: 显示主窗口失败：{e}");
+        }
+        let _ = win.unminimize();
+        let _ = win.set_focus();
+    }
+}
+
+#[cfg(windows)]
+fn wide_null(s: &str) -> Vec<u16> {
+    use std::os::windows::ffi::OsStrExt;
+    std::ffi::OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
+}
+
+/// 单实例：`Local\room-watch-app-<root hash>` 命名互斥体。
+/// 已有实例 → 触发 `Local\room-watch-show-<hash>` 自动复位事件唤出已有窗口后退出 0。
 /// 句柄存进静态变量，保持到进程退出（不主动 CloseHandle）。
 #[cfg(windows)]
 fn acquire_single_instance(root: &Path) {
-    use std::os::windows::ffi::OsStrExt;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::AtomicUsize;
     static MUTEX_HANDLE: AtomicUsize = AtomicUsize::new(0);
     #[link(name = "kernel32")]
     extern "system" {
         fn CreateMutexW(attrs: *mut core::ffi::c_void, initial_owner: i32, name: *const u16) -> *mut core::ffi::c_void;
+        fn CreateEventW(attrs: *mut core::ffi::c_void, manual_reset: i32, initial_state: i32, name: *const u16) -> *mut core::ffi::c_void;
+        fn SetEvent(h: *mut core::ffi::c_void) -> i32;
+        fn CloseHandle(h: *mut core::ffi::c_void) -> i32;
         fn GetLastError() -> u32;
     }
-    let name_utf16: Vec<u16> = std::ffi::OsStr::new(&single_instance_mutex_name(root))
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect();
+    let name_utf16 = wide_null(&single_instance_mutex_name(root));
     unsafe {
         let h = CreateMutexW(std::ptr::null_mut(), 0, name_utf16.as_ptr());
         if h.is_null() {
@@ -489,7 +526,16 @@ fn acquire_single_instance(root: &Path) {
         }
         MUTEX_HANDLE.store(h as usize, Ordering::SeqCst);
         if GetLastError() == 183 {
-            eprintln!("room-watch: 已有实例在运行（root={}），退出", root.display());
+            let ev_name = wide_null(&single_instance_event_name(root));
+            // bManualReset=0（自动复位）、初始无信号；已存在则直接打开
+            let ev = CreateEventW(std::ptr::null_mut(), 0, 0, ev_name.as_ptr());
+            if !ev.is_null() {
+                let _ = SetEvent(ev);
+                let _ = CloseHandle(ev);
+            } else {
+                eprintln!("room-watch: CreateEventW 唤出事件失败");
+            }
+            eprintln!("room-watch: 已有实例在运行（root={}），已发送唤出信号并退出", root.display());
             std::process::exit(0);
         }
     }
@@ -497,6 +543,96 @@ fn acquire_single_instance(root: &Path) {
 
 #[cfg(not(windows))]
 fn acquire_single_instance(_root: &Path) {}
+
+/// 第一实例后台监听唤出事件：收到信号显示并聚焦主窗口；超时循环休眠，进程退出自然结束。
+#[cfg(windows)]
+fn spawn_show_event_listener(app: &AppHandle, root: &Path) {
+    const WAIT_OBJECT_0: u32 = 0;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateEventW(attrs: *mut core::ffi::c_void, manual_reset: i32, initial_state: i32, name: *const u16) -> *mut core::ffi::c_void;
+        fn WaitForSingleObject(h: *mut core::ffi::c_void, timeout_ms: u32) -> u32;
+    }
+    let name = wide_null(&single_instance_event_name(root));
+    let handle = app.clone();
+    std::thread::spawn(move || unsafe {
+        let h = CreateEventW(std::ptr::null_mut(), 0, 0, name.as_ptr());
+        if h.is_null() {
+            eprintln!("room-watch: 创建唤出监听事件失败");
+            return;
+        }
+        loop {
+            if WaitForSingleObject(h, 1000) == WAIT_OBJECT_0 {
+                show_main_window(&handle);
+            }
+        }
+    });
+}
+
+#[cfg(not(windows))]
+fn spawn_show_event_listener(_app: &AppHandle, _root: &Path) {}
+
+fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
+    let open_i = MenuItem::with_id(app, "open_ui", "打开主界面", true, None::<&str>)?;
+    let start_i = MenuItem::with_id(app, "start_monitor", "开启监控", true, None::<&str>)?;
+    let sep = PredefinedMenuItem::separator(app)?;
+    let quit_ui_i = MenuItem::with_id(app, "quit_ui", "退出界面（后台监控继续）", true, None::<&str>)?;
+    let quit_all_i = MenuItem::with_id(app, "quit_all", "退出并停止监控", true, None::<&str>)?;
+    let menu = Menu::with_items(app, &[&open_i, &start_i, &sep, &quit_ui_i, &quit_all_i])?;
+    let icon = match app.default_window_icon().cloned() {
+        Some(i) => i,
+        None => tauri::image::Image::from_bytes(include_bytes!("../icons/icon.ico"))?,
+    };
+    let tray = TrayIconBuilder::with_id("main-tray")
+        .icon(icon)
+        .tooltip("room-watch 房间监控")
+        .menu(&menu)
+        .show_menu_on_left_click(false)
+        .on_menu_event(|app, event| match event.id.as_ref() {
+            "open_ui" => show_main_window(app),
+            "start_monitor" => {
+                let app2 = app.clone();
+                std::thread::spawn(move || {
+                    let st = app2.state::<AppState>();
+                    let r = start_monitor_impl(st.inner());
+                    if !r.ok {
+                        eprintln!("room-watch: 托盘开启监控失败：{:?}", r.error);
+                    }
+                });
+            }
+            "quit_ui" => {
+                ALLOW_EXIT.store(true, Ordering::SeqCst);
+                app.exit(0);
+            }
+            "quit_all" => {
+                ALLOW_EXIT.store(true, Ordering::SeqCst);
+                let app2 = app.clone();
+                std::thread::spawn(move || {
+                    join_start_monitor_thread();
+                    let st = app2.state::<AppState>();
+                    let r = stop_monitor_impl(st.inner());
+                    if !r.ok {
+                        eprintln!("room-watch: 退出前停止监控失败（仍退出界面）：{:?}", r.error);
+                    }
+                    app2.exit(0);
+                });
+            }
+            _ => {}
+        })
+        .on_tray_icon_event(|tray, event| {
+            if let TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
+                ..
+            } = event
+            {
+                show_main_window(tray.app_handle());
+            }
+        })
+        .build(app)?;
+    let _ = TRAY_ICON.set(tray);
+    Ok(())
+}
 
 // ---------------------------------------------------------------- updates (F7-B2)
 
@@ -553,6 +689,8 @@ fn install_update(app: AppHandle, state: State<'_, AppState>) -> Result<(), Stri
     updater::install_update_impl(state.inner())?;
     std::thread::spawn(move || {
         std::thread::sleep(Duration::from_millis(800));
+        join_start_monitor_thread();
+        ALLOW_EXIT.store(true, Ordering::SeqCst);
         app.exit(0);
     });
     Ok(())
@@ -598,7 +736,42 @@ fn main() {
             }
             // F7-B2：首次运行默认开启自启 + 看门狗（selftest 跳过；失败只记日志）
             ensure_default_autostart(st.inner());
+            if let Err(e) = setup_tray(app.handle()) {
+                eprintln!("room-watch: 创建系统托盘失败：{e}");
+            }
+            if !selftest_active() {
+                let tray_only = tray_autostart_mode(&std::env::args().collect::<Vec<_>>());
+                if tray_only {
+                    if let Some(win) = app.get_webview_window("main") {
+                        if let Err(e) = win.hide() {
+                            eprintln!("room-watch: --tray 隐藏主窗口失败：{e}");
+                        }
+                    }
+                }
+                // UI 打开时按 desired 幂等确保监控在跑（后台线程，不阻塞界面）
+                let st_bg = st.inner().clone();
+                let handle_bg = std::thread::spawn(move || {
+                    let r = start_monitor_if_desired_impl(&st_bg);
+                    if !r.ok {
+                        eprintln!("room-watch: 按 desired 检查监控失败（忽略）：{:?}", r.error);
+                    }
+                });
+                if let Ok(mut slot) = START_MONITOR_THREAD.lock() {
+                    *slot = Some(handle_bg);
+                }
+                spawn_show_event_listener(app.handle(), &st.root);
+            }
             Ok(())
+        })
+        .on_window_event(|window, event| {
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                if window.label() == "main" && !ALLOW_EXIT.load(Ordering::SeqCst) && !selftest_active() {
+                    api.prevent_close();
+                    if let Err(e) = window.hide() {
+                        eprintln!("room-watch: 隐藏主窗口到托盘失败：{e}");
+                    }
+                }
+            }
         })
         .invoke_handler(tauri::generate_handler![
             ui_ready,
@@ -640,4 +813,16 @@ fn main() {
         ])
         .run(tauri::generate_context!())
         .expect("error while running room-watch");
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn join_start_monitor_thread_drains_stored_handle_idempotently() {
+        let h = std::thread::spawn(|| std::thread::sleep(std::time::Duration::from_millis(20)));
+        *super::START_MONITOR_THREAD.lock().unwrap() = Some(h);
+        super::join_start_monitor_thread();
+        assert!(super::START_MONITOR_THREAD.lock().unwrap().is_none());
+        super::join_start_monitor_thread();
+    }
 }

@@ -2215,6 +2215,16 @@ pub fn notify_test_args(config: &str, root: &str, channel: &str, send: bool) -> 
 }
 
 pub fn autostart_args(mode: Option<bool>, command: Option<&str>) -> Vec<String> {
+    autostart_args_with_watchdog(mode, command, None)
+}
+
+/// `autostart_args` 解耦版：`--enable` 且 `watchdog_command` 非空时附加 `--watchdog-command`；
+/// `--disable` / `--status` 一律不带。
+pub fn autostart_args_with_watchdog(
+    mode: Option<bool>,
+    command: Option<&str>,
+    watchdog_command: Option<&str>,
+) -> Vec<String> {
     let mut args: Vec<String> = vec!["autostart".into()];
     match mode {
         Some(true) => {
@@ -2223,6 +2233,12 @@ pub fn autostart_args(mode: Option<bool>, command: Option<&str>) -> Vec<String> 
                 if !cmd.trim().is_empty() {
                     args.push("--command".into());
                     args.push(cmd.to_string());
+                }
+            }
+            if let Some(wd) = watchdog_command {
+                if !wd.trim().is_empty() {
+                    args.push("--watchdog-command".into());
+                    args.push(wd.to_string());
                 }
             }
         }
@@ -2243,6 +2259,18 @@ pub fn build_autostart_command(tool_dir: &Path, root: &Path, config: &Path) -> S
         exe.to_string_lossy().replace('/', "\\"),
         root.to_string_lossy().replace('/', "\\"),
         config.to_string_lossy().replace('/', "\\")
+    )
+}
+
+/// Run 开机自启用的托盘界面命令行：`"<tool_dir>\rw-app.exe" --tray --root "<root>"`。
+/// `rw-app` 只解析 `--root`（不解析 `--config`，`config_path` 固定为 `<root>/config.yaml`），
+/// 因此只传 `--tray` 与 `--root`，不写无效 `--config`。
+pub fn build_tray_autostart_command(tool_dir: &Path, root: &Path, _config: &Path) -> String {
+    let exe = tool_dir.join("rw-app.exe");
+    format!(
+        "\"{}\" --tray --root \"{}\"",
+        exe.to_string_lossy().replace('/', "\\"),
+        root.to_string_lossy().replace('/', "\\")
     )
 }
 
@@ -2272,6 +2300,42 @@ pub fn start_monitor_impl(state: &AppState) -> ControlResult {
             let output = combine_output(&o);
             let message = if ok {
                 first_line(&o.stdout).unwrap_or_else(|| "已请求启动监控".into())
+            } else {
+                first_line(&o.stderr)
+                    .or_else(|| first_line(&o.stdout))
+                    .unwrap_or_else(|| format!("启动失败（exit={}）", o.code))
+            };
+            ControlResult { ok, message, output, error: if ok { None } else { Some(format!("exit={}", o.code)) } }
+        }
+        Err(e) => ControlResult::err("启动监控失败".into(), Some(e)),
+    }
+}
+
+/// `rw-agent-cli start --if-desired --root ... --config ...`（尊重用户手动停止时的 `desired=false`）。
+pub fn agent_start_if_desired_args(root: &str, config: &str) -> Vec<String> {
+    vec![
+        "start".into(),
+        "--if-desired".into(),
+        "--root".into(),
+        root.into(),
+        "--config".into(),
+        config.into(),
+    ]
+}
+
+/// UI 启动时按 `desired` 幂等确保监控在跑：不强行拉起用户手动停掉的监控。
+pub fn start_monitor_if_desired_impl(state: &AppState) -> ControlResult {
+    let Some(exe) = resolve_tool(state, "rw-agent-cli.exe") else {
+        let msg = "未找到 rw-agent-cli.exe（应与 rw-app 位于同一目录）".to_string();
+        return ControlResult::err(msg.clone(), Some(msg));
+    };
+    let args = agent_start_if_desired_args(&root_str(state), &config_str(state));
+    match run_tool(&exe, &args, Duration::from_secs(15)) {
+        Ok(o) => {
+            let ok = o.code == 0;
+            let output = combine_output(&o);
+            let message = if ok {
+                first_line(&o.stdout).unwrap_or_else(|| "已按 desired 检查并请求启动监控".into())
             } else {
                 first_line(&o.stderr)
                     .or_else(|| first_line(&o.stdout))
@@ -2408,7 +2472,12 @@ pub fn parse_autostart_json(text: &str) -> Result<AutostartResult, String> {
     })
 }
 
-fn autostart_call(state: &AppState, mode: Option<bool>, command: Option<&str>) -> AutostartResult {
+fn autostart_call(
+    state: &AppState,
+    mode: Option<bool>,
+    command: Option<&str>,
+    watchdog_command: Option<&str>,
+) -> AutostartResult {
     let Some(exe) = resolve_tool(state, "rw-aux-cli.exe") else {
         return AutostartResult {
             ok: false,
@@ -2417,7 +2486,7 @@ fn autostart_call(state: &AppState, mode: Option<bool>, command: Option<&str>) -
             ..Default::default()
         };
     };
-    let args = autostart_args(mode, command);
+    let args = autostart_args_with_watchdog(mode, command, watchdog_command);
     match run_tool(&exe, &args, Duration::from_secs(10)) {
         Ok(o) => {
             if o.code == 0 {
@@ -2445,18 +2514,24 @@ fn autostart_call(state: &AppState, mode: Option<bool>, command: Option<&str>) -
 }
 
 pub fn autostart_status_impl(state: &AppState) -> AutostartResult {
-    autostart_call(state, None, None)
+    autostart_call(state, None, None, None)
 }
 
-/// 用户显式开关自启：enable 时带 `--command`（含 `start --if-desired`）注册 Run + 看门狗任务；
+/// 用户显式开关自启：enable 时 Run 用托盘命令 `rw-app.exe --tray --root ...`，
+/// 看门狗计划任务用 `rw-agent-cli.exe start --if-desired ...`；
 /// 成功后记录 `ui.autostart_initialized=true`（之后不再自动开启）。
 pub fn set_autostart_impl(state: &AppState, enable: bool) -> AutostartResult {
-    let cmd = if enable {
+    let run_cmd = if enable {
+        Some(build_tray_autostart_command(&state.tool_dir, &state.root, &state.config_path))
+    } else {
+        None
+    };
+    let wd_cmd = if enable {
         Some(build_autostart_command(&state.tool_dir, &state.root, &state.config_path))
     } else {
         None
     };
-    let mut r = autostart_call(state, Some(enable), cmd.as_deref());
+    let mut r = autostart_call(state, Some(enable), run_cmd.as_deref(), wd_cmd.as_deref());
     if r.ok {
         r.enabled = enable;
         if let Err(e) = write_local_yaml_leaf(state, &["ui", "autostart_initialized"], Value::Bool(true)) {
@@ -2470,19 +2545,57 @@ fn selftest_active() -> bool {
     std::env::var_os("RW_UI_SELFTEST").is_some() || std::env::args().any(|a| a == "--selftest")
 }
 
+/// 是否需要从旧的「Run 直接拉 agent」迁移到「Run 拉托盘 + 看门狗拉 agent」。
+/// 仅当 `ui.autostart_initialized == true` 且整数 `ui.autostart_tray_v != 1` 时为 true。
+pub fn needs_tray_autostart_migration(doc: &Value) -> bool {
+    let ui = doc.get("ui");
+    let initialized = ui
+        .and_then(|u| u.get("autostart_initialized"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let tray_v = ui.and_then(|u| u.get("autostart_tray_v")).and_then(|v| v.as_i64());
+    initialized && tray_v != Some(1)
+}
+
+/// 是否含 `--tray`（开机自启驻留托盘模式，不弹主窗口）。
+pub fn tray_autostart_mode(args: &[String]) -> bool {
+    args.iter().any(|a| a == "--tray")
+}
+
+fn read_local_yaml_doc(state: &AppState) -> Value {
+    let p = local_config_path(state);
+    fs::read_to_string(p)
+        .ok()
+        .and_then(|t| serde_yaml::from_str::<Value>(&t).ok())
+        .unwrap_or(Value::Null)
+}
+
 /// 首次运行默认开启自启 + 看门狗任务（main.rs setup 调用；selftest 跳过）。
 pub fn ensure_default_autostart(state: &AppState) {
     ensure_default_autostart_inner(state, selftest_active());
 }
 
 /// 与 [`ensure_default_autostart`] 同逻辑，`skip=true` 时直接返回（便于单测）。
-/// 只在 `ui.autostart_initialized` 缺失/false 时执行一次；失败只 eprintln，不阻塞启动；
-/// 用户手动关过（已 true）就不再自动开。
+/// 1. `autostart_initialized` 缺失/false：调 `set_autostart_impl(true)` 后写 `autostart_initialized: true`，
+///    成功时再写 `autostart_tray_v: 1`（保持原有失败也写 initialized 的语义）。
+/// 2. 已初始化但 `autostart_tray_v != 1`：一次性迁移自启命令；仅迁移成功才写 `autostart_tray_v: 1`，
+///    失败只 `eprintln!` 不改文件（下次启动可重试），不阻塞 UI 启动。
 pub fn ensure_default_autostart_inner(state: &AppState, skip: bool) {
     if skip {
         return;
     }
     if read_ui_autostart_initialized(state) {
+        if needs_tray_autostart_migration(&read_local_yaml_doc(state)) {
+            let r = set_autostart_impl(state, true);
+            if r.ok {
+                if let Err(e) = write_local_yaml_leaf(state, &["ui", "autostart_tray_v"], Value::from(1)) {
+                    eprintln!("room-watch: 写入 ui.autostart_tray_v 失败：{e}");
+                }
+            } else {
+                let msg = r.error.clone().unwrap_or_else(|| r.message.clone());
+                eprintln!("room-watch: 自启托盘化迁移失败（忽略，下次启动重试）：{msg}");
+            }
+        }
         return;
     }
     let r = set_autostart_impl(state, true);
@@ -2492,11 +2605,14 @@ pub fn ensure_default_autostart_inner(state: &AppState, skip: bool) {
     }
     if let Err(e) = write_local_yaml_leaf(state, &["ui", "autostart_initialized"], Value::Bool(true)) {
         eprintln!("room-watch: 写入 ui.autostart_initialized 失败：{e}");
+    } else if r.ok {
+        if let Err(e) = write_local_yaml_leaf(state, &["ui", "autostart_tray_v"], Value::from(1)) {
+            eprintln!("room-watch: 写入 ui.autostart_tray_v 失败：{e}");
+        }
     }
 }
 
-/// 单实例互斥体名：`Local\room-watch-app-<root 路径 FNV-1a 64 位哈希>`。
-pub fn single_instance_mutex_name(root: &Path) -> String {
+fn root_instance_hash(root: &Path) -> String {
     let norm = normalize_lexical(root).unwrap_or_else(|| root.to_path_buf());
     let key = path_key(&norm);
     let key = key.trim_end_matches('/');
@@ -2505,7 +2621,17 @@ pub fn single_instance_mutex_name(root: &Path) -> String {
         h ^= *b as u64;
         h = h.wrapping_mul(0x0000_0100_0000_01b3);
     }
-    format!("Local\\room-watch-app-{h:016x}")
+    format!("{h:016x}")
+}
+
+/// 单实例互斥体名：`Local\room-watch-app-<root 路径 FNV-1a 64 位哈希>`。
+pub fn single_instance_mutex_name(root: &Path) -> String {
+    format!("Local\\room-watch-app-{}", root_instance_hash(root))
+}
+
+/// 单实例唤出事件名（自动复位）：`Local\room-watch-show-<同一 root 哈希>`。
+pub fn single_instance_event_name(root: &Path) -> String {
+    format!("Local\\room-watch-show-{}", root_instance_hash(root))
 }
 
 // ---------------------------------------------------------------- onboarding (F2a)
@@ -4297,5 +4423,92 @@ mod tests {
         let c = single_instance_mutex_name(Path::new("C:/Users/Bob/room-watch"));
         assert_ne!(a, c);
         assert!(a.len() <= 120, "{a}");
+    }
+
+    #[test]
+    fn tray_autostart_command_uses_tray_root_and_quotes_spaces() {
+        let cmd = build_tray_autostart_command(
+            Path::new("D:/Program Files/room-watch"),
+            Path::new("C:/Users/Alec/Room Data"),
+            Path::new("C:/Users/Alec/Room Data/config.yaml"),
+        );
+        assert_eq!(
+            cmd,
+            r#""D:\Program Files\room-watch\rw-app.exe" --tray --root "C:\Users\Alec\Room Data""#
+        );
+        assert!(!cmd.contains("--config"), "rw-app 不解析 --config，不能写无效参数：{cmd}");
+    }
+
+    #[test]
+    fn autostart_args_with_watchdog_split_and_fallback() {
+        assert_eq!(
+            autostart_args_with_watchdog(Some(true), Some("run x"), Some("wd y")),
+            vec!["autostart", "--enable", "--command", "run x", "--watchdog-command", "wd y", "--json"]
+        );
+        // watchdog 缺省或空 → 不附加 --watchdog-command（由 CLI 回退）
+        assert_eq!(
+            autostart_args_with_watchdog(Some(true), Some("run x"), None),
+            vec!["autostart", "--enable", "--command", "run x", "--json"]
+        );
+        assert_eq!(
+            autostart_args_with_watchdog(Some(true), Some("run x"), Some("   ")),
+            vec!["autostart", "--enable", "--command", "run x", "--json"]
+        );
+        // disable / status 不带 watchdog
+        assert_eq!(
+            autostart_args_with_watchdog(Some(false), None, Some("wd y")),
+            vec!["autostart", "--disable", "--json"]
+        );
+        assert_eq!(
+            autostart_args_with_watchdog(None, None, Some("wd y")),
+            vec!["autostart", "--status", "--json"]
+        );
+        // 原 autostart_args 行为完全不变
+        assert_eq!(
+            autostart_args(Some(true), Some("cmd x")),
+            vec!["autostart", "--enable", "--command", "cmd x", "--json"]
+        );
+    }
+
+    #[test]
+    fn tray_autostart_migration_pure_predicate() {
+        let y = |s: &str| serde_yaml::from_str::<Value>(s).unwrap();
+        assert!(needs_tray_autostart_migration(&y("ui:\n  autostart_initialized: true\n")));
+        assert!(needs_tray_autostart_migration(&y("ui:\n  autostart_initialized: true\n  autostart_tray_v: 0\n")));
+        assert!(needs_tray_autostart_migration(&y("ui:\n  autostart_initialized: true\n  autostart_tray_v: \"1\"\n")));
+        assert!(!needs_tray_autostart_migration(&y("ui:\n  autostart_initialized: true\n  autostart_tray_v: 1\n")));
+        assert!(!needs_tray_autostart_migration(&y("ui:\n  autostart_initialized: false\n")));
+        assert!(!needs_tray_autostart_migration(&y("ui:\n  onboarded: true\n")));
+        assert!(!needs_tray_autostart_migration(&Value::Null));
+    }
+
+    #[test]
+    fn agent_start_if_desired_places_flag_right_after_start() {
+        let a = agent_start_if_desired_args("C:/r x", "C:/r x/config.yaml");
+        assert_eq!(
+            a,
+            vec!["start", "--if-desired", "--root", "C:/r x", "--config", "C:/r x/config.yaml"]
+        );
+        assert_eq!(a[1], "--if-desired");
+        // 原 agent_start_args 不带 --if-desired
+        assert!(!agent_start_args("C:/r", "C:/r/config.yaml").contains(&"--if-desired".to_string()));
+    }
+
+    #[test]
+    fn tray_autostart_mode_and_event_name() {
+        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        assert!(tray_autostart_mode(&s(&["app.exe", "--tray"])));
+        assert!(tray_autostart_mode(&s(&["app.exe", "--tray", "--root", "D:/r"])));
+        assert!(!tray_autostart_mode(&s(&["app.exe"])));
+        assert!(!tray_autostart_mode(&s(&["app.exe", "--tray-only", "--selftest"])));
+
+        let a = single_instance_event_name(Path::new("C:/Users/Alice/room-watch"));
+        let b = single_instance_event_name(Path::new("c:\\users\\alice\\room-watch\\"));
+        assert_eq!(a, b, "event 名大小写/斜杠归一");
+        assert!(a.starts_with("Local\\room-watch-show-"), "{a}");
+        let m = single_instance_mutex_name(Path::new("C:/Users/Alice/room-watch"));
+        assert_ne!(a, m, "event 与 mutex 名不能相同");
+        assert_eq!(a.rsplit('-').next(), m.rsplit('-').next(), "同一 root 哈希后缀");
+        assert_ne!(a, single_instance_event_name(Path::new("C:/Users/Bob/room-watch")));
     }
 }

@@ -35,6 +35,96 @@ use crate::VERSION;
 pub const LOG_MAX_BYTES: u64 = 2 * 1024 * 1024;
 pub const STATUS_INTERVAL_MS: u64 = 1000;
 
+// ---------------------------------------------------------------- 跨进程命名互斥体（guard / watch 单实例）
+
+/// 规范化 root 路径（去掉 `.`/`..`，统一分隔符并转小写）后按 FNV-1a 哈希生成互斥体名。
+pub fn role_mutex_name(role: &str, root: &Path) -> String {
+    let mut norm = PathBuf::new();
+    for c in root.components() {
+        match c {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                norm.pop();
+            }
+            _ => norm.push(c.as_os_str()),
+        }
+    }
+    let key = norm.to_string_lossy().replace('\\', "/");
+    let key = if cfg!(windows) { key.to_lowercase() } else { key };
+    let key = key.trim_end_matches('/');
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in key.as_bytes() {
+        h ^= *b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("Local\\room-watch-{role}-{h:016x}")
+}
+
+/// 命名互斥体句柄守卫：保持句柄存活即占住互斥体，Drop 时 CloseHandle。
+pub struct NamedMutex {
+    handle: usize,
+    acquired: bool,
+}
+
+impl NamedMutex {
+    pub fn acquired(&self) -> bool {
+        self.acquired
+    }
+}
+
+impl Drop for NamedMutex {
+    fn drop(&mut self) {
+        #[cfg(windows)]
+        if self.handle != 0 {
+            unsafe {
+                kernel32_close_handle(self.handle);
+            }
+            self.handle = 0;
+        }
+    }
+}
+
+#[cfg(windows)]
+unsafe fn kernel32_close_handle(h: usize) {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CloseHandle(handle: *mut core::ffi::c_void) -> i32;
+    }
+    CloseHandle(h as *mut core::ffi::c_void);
+}
+
+/// 尝试抢占命名互斥体；`CreateMutexW` 本身失败时 fail-open（不误伤监控可用性）。
+#[cfg(windows)]
+pub fn acquire_named_mutex(name: &str) -> NamedMutex {
+    use std::os::windows::ffi::OsStrExt;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateMutexW(attrs: *mut core::ffi::c_void, initial_owner: i32, name: *const u16) -> *mut core::ffi::c_void;
+        fn GetLastError() -> u32;
+    }
+    const ERROR_ALREADY_EXISTS: u32 = 183;
+    let wide: Vec<u16> = std::ffi::OsStr::new(name).encode_wide().chain(std::iter::once(0)).collect();
+    unsafe {
+        let h = CreateMutexW(std::ptr::null_mut(), 0, wide.as_ptr());
+        if h.is_null() {
+            return NamedMutex { handle: 0, acquired: true };
+        }
+        let err = GetLastError();
+        NamedMutex { handle: h as usize, acquired: err != ERROR_ALREADY_EXISTS }
+    }
+}
+
+#[cfg(not(windows))]
+pub fn acquire_named_mutex(_name: &str) -> NamedMutex {
+    NamedMutex { handle: 0, acquired: true }
+}
+
+/// 触发事件过滤：仅当 tracker 本轮完成连续帧确认且距上次触发已过冷却期才发事件。
+pub fn should_emit_trigger(entered: bool, last_trigger_s: Option<f64>, now_s: f64, cooldown_seconds: f64) -> bool {
+    let cooldown_ok = last_trigger_s.map(|t| now_s - t >= cooldown_seconds).unwrap_or(true);
+    entered && cooldown_ok
+}
+
 // ---------------------------------------------------------------- 状态文件模型
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -832,6 +922,29 @@ pub fn run_watcher(opts: &WatcherOptions) -> ExitOutcome {
     let started_at = iso(started_ms);
     let pid = std::process::id();
 
+    // 防多开互斥：打开摄像头之前抢占 watch 命名互斥体（句柄保持到 run_watcher 返回）。
+    // 冲突时不覆盖胜者的 status.json，只写 last_exit(reason=already_running, code=4) 并非 0 退出，
+    // 由 guardian 按带退避 Restart 处理，等孤儿 watch 消亡后自动接管摄像头。
+    let watch_mutex_name = role_mutex_name("watch", root);
+    let _watch_mutex = acquire_named_mutex(&watch_mutex_name);
+    if !_watch_mutex.acquired() {
+        let now = rw_core::now_ms();
+        let msg = format!("已有其他 watch 持有互斥体 {watch_mutex_name}，不打开摄像头并退出");
+        logger.warn(&format!("agent already_running code=4 detail={msg}"));
+        let _ = write_last_exit(
+            &last_exit_path(root),
+            &LastExitFile {
+                reason: "already_running".to_string(),
+                at: iso(now),
+                at_ms: now,
+                code: 4,
+                frames: 0,
+                detail: Some(msg.clone()),
+            },
+        );
+        return ExitOutcome { code: 4, reason: "already_running".to_string(), detail: Some(msg) };
+    }
+
     // 测试钩子：立即异常退出（验证 guardian 重启与退避）
     if std::env::var("RW_AGENT_TEST_CRASH").ok().as_deref() == Some("1") {
         return fail_exit(root, &logger, started_ms, "camera_error", 3, "test_crash".into(), 0);
@@ -910,6 +1023,7 @@ pub fn run_watcher(opts: &WatcherOptions) -> ExitOutcome {
     let mut backoff = settings.reconnect_seconds;
     let loop_start = Instant::now();
     let mut last_status_write: Option<Instant> = None;
+    let mut last_status_write_err_log: Option<Instant> = None;
     let mut voice_reload = VoiceReloadState::default();
     let finite = is_finite_source(&settings.source);
 
@@ -1009,10 +1123,7 @@ pub fn run_watcher(opts: &WatcherOptions) -> ExitOutcome {
                                     rec.on_detection(recorder.recording(), now_s);
                                 }
                                 let entered = tracker.observe(has_person);
-                                let cooldown_ok = last_trigger_s
-                                    .map(|t| now_s - t >= settings.cooldown_seconds)
-                                    .unwrap_or(true);
-                                if entered && cooldown_ok {
+                                if should_emit_trigger(entered, last_trigger_s, now_s, settings.cooldown_seconds) {
                                     tracker.reset();
                                     last_trigger_s = Some(now_s);
                                     let ts_ms = rw_core::now_ms();
@@ -1152,7 +1263,15 @@ pub fn run_watcher(opts: &WatcherOptions) -> ExitOutcome {
                             None,
                             now,
                         );
-                        let _ = write_status(&status_path(root), &st);
+                        if let Err(e) = write_status(&status_path(root), &st) {
+                            if last_status_write_err_log
+                                .map(|t| t.elapsed() >= Duration::from_secs(30))
+                                .unwrap_or(true)
+                            {
+                                logger.warn(&format!("status.json 写入失败（可能导致心跳过期误判，不影响写入频率）: {e}"));
+                                last_status_write_err_log = Some(Instant::now());
+                            }
+                        }
                         last_status_write = Some(Instant::now());
                     }
                     if let Some(ms) = test_delay_ms {
@@ -1704,5 +1823,68 @@ mod desired_state_tests {
         assert_eq!(mock.multipart_calls.load(Ordering::SeqCst), 1, "有效视频上传发送一次");
         assert_eq!(ob.get(id_ok).unwrap().unwrap().status, OutboxStatus::Delivered);
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn role_mutex_name_normalizes_root_and_separates_roles() {
+        let a = role_mutex_name("guard", Path::new("C:/Users/Alec/Room-Watch/"));
+        let b = role_mutex_name("guard", Path::new("c:\\users\\alec\\room-watch\\."));
+        assert_eq!(a, b, "大小写/斜杠/末尾斜杠归一后同名");
+        assert!(a.starts_with("Local\\room-watch-guard-"), "{a}");
+        let w = role_mutex_name("watch", Path::new("C:/Users/Alec/room-watch"));
+        assert_ne!(a, w, "guard 与 watch 互斥体名不同");
+        let c = role_mutex_name("guard", Path::new("C:/Users/Bob/room-watch"));
+        assert_ne!(a, c, "不同 root 不同互斥体");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn named_mutex_contention_within_process_and_release_on_drop() {
+        let name = role_mutex_name("unit-test-mutex", &crate::pipeline::test_support::temp_root("mtx"));
+        let g1 = acquire_named_mutex(&name);
+        assert!(g1.acquired(), "第一次获取应成功");
+        let g2 = acquire_named_mutex(&name);
+        assert!(!g2.acquired(), "第二次获取应检测到 ERROR_ALREADY_EXISTS");
+        drop(g2);
+        drop(g1);
+        let g3 = acquire_named_mutex(&name);
+        assert!(g3.acquired(), "释放句柄后再次获取应成功");
+    }
+
+    #[test]
+    fn cooldown_and_person_leave_reentry_semantics() {
+        let mut t = TriggerTracker::new(3);
+        let mut now_s = 100.0;
+        let mut last_trigger: Option<f64> = None;
+        let fire = |has_person: bool, now_s: f64, last_trigger: &mut Option<f64>, t: &mut TriggerTracker| {
+            let entered = t.observe(has_person);
+            if should_emit_trigger(entered, *last_trigger, now_s, 30.0) {
+                *last_trigger = Some(now_s);
+                return true;
+            }
+            false
+        };
+        assert!(!fire(true, now_s, &mut last_trigger, &mut t));
+        now_s += 0.5;
+        assert!(!fire(true, now_s, &mut last_trigger, &mut t));
+        now_s += 0.5;
+        assert!(fire(true, now_s, &mut last_trigger, &mut t));
+        // 冷却期内人离开再回来：tracker 能再次 entered，但 cooldown 拦截
+        assert!(!fire(false, now_s + 1.0, &mut last_trigger, &mut t));
+        now_s += 1.0;
+        assert!(!fire(true, now_s, &mut last_trigger, &mut t));
+        now_s += 0.5;
+        assert!(!fire(true, now_s, &mut last_trigger, &mut t));
+        now_s += 0.5;
+        assert!(!fire(true, now_s, &mut last_trigger, &mut t), "冷却期内不重复触发");
+        // 冷却结束后人再走再进 → 触发
+        now_s += 60.0;
+        assert!(!fire(false, now_s, &mut last_trigger, &mut t));
+        now_s += 0.5;
+        assert!(!fire(true, now_s, &mut last_trigger, &mut t));
+        now_s += 0.5;
+        assert!(!fire(true, now_s, &mut last_trigger, &mut t));
+        now_s += 0.5;
+        assert!(fire(true, now_s, &mut last_trigger, &mut t), "人离开后再进入且过冷却必须能触发");
     }
 }

@@ -2709,7 +2709,7 @@ dependencies = [
 
 [[package]]
 name = "rw-app"
-version = "0.2.9"
+version = "0.2.10"
 dependencies = [
  "rusqlite",
  "rw-core",
@@ -3300,6 +3300,7 @@ dependencies = [
  "heck",
  "http",
  "http-range",
+ "image",
  "jni",
  "libc",
  "log",

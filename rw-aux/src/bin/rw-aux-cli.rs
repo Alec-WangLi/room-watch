@@ -14,9 +14,10 @@ fn usage() -> &'static str {
         同步播报一句（SAPI，可听性需人耳确认）；语音关闭返回非 0（--force 仅供试听强制播报）\n\
   rw-aux-cli heartbeat --test [--url URL] [--timeout SECS] [--config P] [--root DIR] [--json]\n\
         发一次心跳 GET（默认用配置 monitor.heartbeat_url / heartbeat_timeout_seconds）\n\
-  rw-aux-cli autostart --status | --enable | --disable [--key HKCU\\...] [--value-name N] [--command CMD] [--json]\n\
+  rw-aux-cli autostart --status | --enable | --disable [--key HKCU\\...] [--value-name N] [--command CMD] [--watchdog-command CMD] [--json]\n\
         HKCU Run 键增/删/查 + 计划任务看门狗 room-watch-watchdog（每 5 分钟幂等拉起，--json 带 watchdog_enabled/watchdog_task）；\n\
-        --command 建议使用 `start --if-desired --root <root> --config <config>`（引号包 exe 时按引号拆分）；默认只读 status，值名 room-watch\n\
+        --command 写 Run 值（建议托盘命令 `rw-app.exe --tray --root <root>`）；--watchdog-command 指定看门狗计划任务命令\n\
+        （未传时回退用 --command 的值，保持旧行为）；默认只读 status，值名 room-watch\n\
 \n\
 通用选项:\n\
   --config P    配置文件（默认 <root>/config.yaml）\n\
@@ -214,6 +215,14 @@ fn cmd_heartbeat(p: &Parsed) -> i32 {
     }
 }
 
+/// 看门狗计划任务命令：显式传了非空 `--watchdog-command` 用之，否则回退 `--command`（纯函数，便于单测）。
+fn watchdog_command_or(opt: Option<&str>, run_command: &str) -> String {
+    match opt {
+        Some(s) if !s.trim().is_empty() => s.to_string(),
+        _ => run_command.to_string(),
+    }
+}
+
 fn cmd_autostart(p: &Parsed) -> i32 {
     let enable = p.has("enable");
     let disable = p.has("disable");
@@ -235,7 +244,8 @@ fn cmd_autostart(p: &Parsed) -> i32 {
     let json = p.has("json");
     if enable {
         let command = p.opt("command").map(|s| s.to_string()).unwrap_or_else(autostart::default_command);
-        match autostart::enable_all(&subkey, value_name, &command) {
+        let watchdog_command = watchdog_command_or(p.opt("watchdog-command"), &command);
+        match autostart::enable_all_split(&subkey, value_name, &command, &watchdog_command) {
             Ok(st) => {
                 if json {
                     println!(
@@ -359,4 +369,37 @@ fn main() {
     // 这里不 sleep：say 已经同步播完；退出前无需额外等待
     let _ = Duration::from_millis(0);
     std::process::exit(code);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn s(v: &[&str]) -> Vec<String> {
+        v.iter().map(|x| x.to_string()).collect()
+    }
+
+    #[test]
+    fn autostart_watchdog_command_parses_and_falls_back() {
+        let p = parse_args(&s(&[
+            "autostart", "--enable", "--command", "run-cmd", "--watchdog-command", "wd-cmd",
+        ]))
+        .unwrap();
+        assert_eq!(p.opt("command"), Some("run-cmd"));
+        assert_eq!(p.opt("watchdog-command"), Some("wd-cmd"));
+        assert_eq!(watchdog_command_or(p.opt("watchdog-command"), "run-cmd"), "wd-cmd");
+
+        // 未传 --watchdog-command → 回退 run_command（保持旧行为）
+        let p2 = parse_args(&s(&["autostart", "--enable", "--command", "run-cmd"])).unwrap();
+        assert_eq!(p2.opt("watchdog-command"), None);
+        assert_eq!(watchdog_command_or(p2.opt("watchdog-command"), "run-cmd"), "run-cmd");
+        assert_eq!(watchdog_command_or(Some("  "), "run-cmd"), "run-cmd");
+
+        // --watchdog-command=... 内联形式也支持
+        let p3 = parse_args(&s(&["autostart", "--enable", "--command=run", "--watchdog-command=wd-z"])).unwrap();
+        assert_eq!(watchdog_command_or(p3.opt("watchdog-command"), "run"), "wd-z");
+
+        // 缺取值报错，不触碰注册表/计划任务
+        assert!(parse_args(&s(&["autostart", "--enable", "--watchdog-command"])).is_err());
+        assert!(parse_args(&s(&["autostart", "--enable", "--watchdog-command", ""])).is_err());
+    }
 }

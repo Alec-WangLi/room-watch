@@ -386,36 +386,178 @@ fn spawn_detached(exe: &Path, args: &[String]) -> Result<u32, String> {
 pub enum StartDecision {
     /// `--if-desired` 且 desired_state=false → 不 spawn、不改文件
     SkipDesired,
-    /// guardian.pid 存活，或 status.json 的 pid 存活且 state=running → 幂等返回
+    /// 仅 guardian.pid 存活 → 幂等返回
     AlreadyRunning(u32),
+    /// guardian.pid 不存活但 status.json 的 watch pid 仍活（孤儿 watch）→ 先清理再 spawn guardian
+    CleanOrphanWatch(u32),
     /// 正常拉起
     Spawn,
 }
 
-fn running_guardian_pid(root: &Path) -> Option<u32> {
-    if let Some(pid) = watcher::read_guardian_pid(root) {
-        if pid_alive(pid) {
-            return Some(pid);
+/// 纯函数：start 决策（仅在 guardian.pid 存活时判 AlreadyRunning；guardian 死而 watch 活判孤儿待清理）。
+pub fn decide_start_from_state(
+    if_desired: bool,
+    desired: bool,
+    guardian_pid: Option<u32>,
+    guardian_pid_alive: bool,
+    status_pid: Option<u32>,
+    status_pid_alive: bool,
+) -> StartDecision {
+    if if_desired && !desired {
+        return StartDecision::SkipDesired;
+    }
+    if let Some(gp) = guardian_pid {
+        if guardian_pid_alive {
+            return StartDecision::AlreadyRunning(gp);
         }
     }
-    match watcher::read_status(&watcher::status_path(root)) {
-        Some(st) if st.state == "running" && pid_alive(st.pid) => Some(st.pid),
-        _ => None,
+    if let Some(sp) = status_pid {
+        if sp != 0 && status_pid_alive {
+            return StartDecision::CleanOrphanWatch(sp);
+        }
     }
+    StartDecision::Spawn
+}
+
+/// 纯函数：校验候选 pid 当前是否确为可清理的孤儿 watch（防 PID 复用误杀）。
+pub fn is_killable_orphan_watch(
+    expected_exe_name: &str,
+    actual_image_path: &str,
+    proc_create_ms: Option<i64>,
+    status_started_ms: i64,
+    status_pid_match: bool,
+) -> bool {
+    if !status_pid_match {
+        return false;
+    }
+    let actual_name = actual_image_path.rsplit(['\\', '/']).next().unwrap_or("");
+    if actual_name.is_empty() || !actual_name.eq_ignore_ascii_case(expected_exe_name) {
+        return false;
+    }
+    if status_started_ms > 0 {
+        if let Some(created_ms) = proc_create_ms {
+            if created_ms < status_started_ms.saturating_sub(10_000) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// 纯流程辅助：孤儿 watch 分支通过注入的终止闭包清理后再返回 Spawn（测试不碰真实进程）。
+pub fn cleanup_orphan_if_needed(
+    decision: StartDecision,
+    kill_fn: &dyn Fn(u32) -> Result<(), String>,
+) -> StartDecision {
+    if let StartDecision::CleanOrphanWatch(pid) = decision {
+        if let Err(e) = kill_fn(pid) {
+            eprintln!("start: 清理孤儿 watch pid={pid} 失败（新 guardian 将通过互斥退避接管）: {e}");
+        }
+        return StartDecision::Spawn;
+    }
+    decision
+}
+
+/// 终止指定孤儿 watch pid：先核验镜像名（须为 expected_exe_name）与进程创建时间/pid 匹配，任一不符绝不 TerminateProcess。
+#[cfg(windows)]
+fn terminate_pid(pid: u32, expected_exe_name: &str, status_pid_match: bool, status_started_ms: i64) -> Result<(), String> {
+    if pid == 0 || pid == std::process::id() {
+        return Err(format!("拒绝终止非法或自身 pid={pid}"));
+    }
+    #[repr(C)]
+    struct FileTime {
+        dw_low_date_time: u32,
+        dw_high_date_time: u32,
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn OpenProcess(desired_access: u32, inherit_handle: i32, process_id: u32) -> *mut core::ffi::c_void;
+        fn TerminateProcess(process: *mut core::ffi::c_void, exit_code: u32) -> i32;
+        fn QueryFullProcessImageNameW(process: *mut core::ffi::c_void, flags: u32, exe_name: *mut u16, size: *mut u32) -> i32;
+        fn GetProcessTimes(process: *mut core::ffi::c_void, creation: *mut FileTime, exit: *mut FileTime, kernel: *mut FileTime, user: *mut FileTime) -> i32;
+        fn CloseHandle(handle: *mut core::ffi::c_void) -> i32;
+    }
+    const PROCESS_TERMINATE: u32 = 0x0001;
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE, 0, pid);
+        if h.is_null() {
+            return Err(format!("OpenProcess(QUERY|TERMINATE) pid={pid} 失败，拒绝终止"));
+        }
+        let mut buf = [0u16; 1024];
+        let mut len: u32 = buf.len() as u32;
+        let img_ok = QueryFullProcessImageNameW(h, 0, buf.as_mut_ptr(), &mut len);
+        let image_path = if img_ok != 0 && len > 0 {
+            String::from_utf16_lossy(&buf[..len as usize])
+        } else {
+            String::new()
+        };
+        let mut c = FileTime { dw_low_date_time: 0, dw_high_date_time: 0 };
+        let mut e = FileTime { dw_low_date_time: 0, dw_high_date_time: 0 };
+        let mut k = FileTime { dw_low_date_time: 0, dw_high_date_time: 0 };
+        let mut u = FileTime { dw_low_date_time: 0, dw_high_date_time: 0 };
+        let time_ok = GetProcessTimes(h, &mut c, &mut e, &mut k, &mut u);
+        let proc_create_ms = if time_ok != 0 {
+            let ticks = ((c.dw_high_date_time as i64) << 32) | (c.dw_low_date_time as i64);
+            Some(ticks / 10_000 - 11_644_473_600_000)
+        } else {
+            None
+        };
+        if image_path.is_empty() || proc_create_ms.is_none() {
+            CloseHandle(h);
+            return Err(format!("pid={pid} 进程信息查询失败（镜像为空或创建时间获取失败），绝不 TerminateProcess"));
+        }
+        if !is_killable_orphan_watch(expected_exe_name, &image_path, proc_create_ms, status_started_ms, status_pid_match) {
+            CloseHandle(h);
+            return Err(format!(
+                "pid={pid} 非确认的孤儿 watch（镜像={image_path}），拒绝 TerminateProcess，交由新 guardian 互斥退避接管"
+            ));
+        }
+        let ok = TerminateProcess(h, 1);
+        CloseHandle(h);
+        if ok == 0 {
+            return Err(format!("TerminateProcess pid={pid} 失败"));
+        }
+    }
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        if !pid_alive(pid) {
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn terminate_pid(_pid: u32, _expected_exe_name: &str, _status_pid_match: bool, _status_started_ms: i64) -> Result<(), String> {
+    Err("非 Windows 不支持终止孤儿 watch".into())
 }
 
 pub fn decide_start(root: &Path, if_desired: bool) -> StartDecision {
-    if if_desired && !watcher::read_desired(root) {
-        return StartDecision::SkipDesired;
-    }
-    match running_guardian_pid(root) {
-        Some(pid) => StartDecision::AlreadyRunning(pid),
-        None => StartDecision::Spawn,
-    }
+    let desired = watcher::read_desired(root);
+    let gpid = watcher::read_guardian_pid(root);
+    let g_alive = gpid.map(pid_alive).unwrap_or(false);
+    let st_pid = watcher::read_status(&watcher::status_path(root))
+        .filter(|s| s.state == "running")
+        .map(|s| s.pid);
+    let st_alive = st_pid.map(pid_alive).unwrap_or(false);
+    decide_start_from_state(if_desired, desired, gpid, g_alive, st_pid, st_alive)
 }
 
 fn cmd_start(p: &ParsedArgs, root: &Path, config: &Path) -> i32 {
-    match decide_start(root, p.flag("if-desired")) {
+    let decision = {
+        let initial = decide_start(root, p.flag("if-desired"));
+        let status = watcher::read_status(&watcher::status_path(root));
+        cleanup_orphan_if_needed(initial, &|pid| {
+            let (pid_match, started_ms) = status
+                .as_ref()
+                .map(|s| (s.pid == pid && s.state == "running", s.started_ms))
+                .unwrap_or((false, 0));
+            terminate_pid(pid, "rw-agent-cli.exe", pid_match, started_ms)
+        })
+    };
+    match decision {
         StartDecision::SkipDesired => {
             println!("start: desired=false, skip");
             return 0;
@@ -427,7 +569,7 @@ fn cmd_start(p: &ParsedArgs, root: &Path, config: &Path) -> i32 {
             println!("guardian already running pid={pid}");
             return 0;
         }
-        StartDecision::Spawn => {}
+        StartDecision::CleanOrphanWatch(_) | StartDecision::Spawn => {} // cleanup_orphan_if_needed 已处理孤儿分支
     }
     watcher::clear_paused(root);
     watcher::clear_stop_request(root);
@@ -795,7 +937,7 @@ mod tests {
         watcher::remove_guardian_pid_if(&root, u32::MAX);
         let st = StatusFile { pid: me, state: "running".into(), ..Default::default() };
         watcher::write_status(&watcher::status_path(&root), &st).unwrap();
-        assert_eq!(decide_start(&root, false), StartDecision::AlreadyRunning(me));
+        assert_eq!(decide_start(&root, false), StartDecision::CleanOrphanWatch(me), "guardian 死而 watch 活 → 孤儿 watch 待清理后 spawn");
         let st2 = StatusFile { pid: me, state: "stopped".into(), ..Default::default() };
         watcher::write_status(&watcher::status_path(&root), &st2).unwrap();
         assert_eq!(decide_start(&root, false), StartDecision::Spawn, "state!=running → spawn");
@@ -826,6 +968,58 @@ mod tests {
         assert_eq!(cmd_start(&p, &root, &cfg), 0);
         assert!(watcher::read_desired(&root), "幂等命中保持 desired=true");
         assert_eq!(watcher::read_guardian_pid(&root), Some(me), "不覆盖 guardian.pid / 不 spawn");
+    }
+
+    #[test]
+    fn decide_start_orphan_watch_pure_rules() {
+        let gp = Some(1001);
+        let sp = Some(2002);
+        assert_eq!(decide_start_from_state(true, false, gp, false, sp, true), StartDecision::SkipDesired);
+        assert_eq!(decide_start_from_state(false, true, gp, true, sp, true), StartDecision::AlreadyRunning(1001),
+            "guardian 存活时 watch 存活不视为孤儿");
+        assert_eq!(decide_start_from_state(false, true, gp, false, sp, true), StartDecision::CleanOrphanWatch(2002));
+        assert_eq!(decide_start_from_state(true, true, None, false, sp, true), StartDecision::CleanOrphanWatch(2002));
+        assert_eq!(decide_start_from_state(false, true, Some(u32::MAX), false, Some(u32::MAX - 1), false), StartDecision::Spawn);
+        assert_eq!(decide_start_from_state(false, true, None, false, None, false), StartDecision::Spawn);
+    }
+
+    #[test]
+    fn cleanup_orphan_calls_only_injected_killer() {
+        let killed = std::cell::RefCell::new(Vec::new());
+        let fake_kill = |pid: u32| -> Result<(), String> {
+            killed.borrow_mut().push(pid);
+            Ok(())
+        };
+        assert_eq!(cleanup_orphan_if_needed(StartDecision::CleanOrphanWatch(2002), &fake_kill), StartDecision::Spawn);
+        assert_eq!(killed.borrow().as_slice(), &[2002], "只对孤儿 pid 调一次终止闭包");
+        assert_eq!(cleanup_orphan_if_needed(StartDecision::AlreadyRunning(1001), &fake_kill), StartDecision::AlreadyRunning(1001));
+        assert_eq!(cleanup_orphan_if_needed(StartDecision::SkipDesired, &fake_kill), StartDecision::SkipDesired);
+        assert_eq!(cleanup_orphan_if_needed(StartDecision::Spawn, &fake_kill), StartDecision::Spawn);
+        assert_eq!(killed.borrow().as_slice(), &[2002], "非孤儿分支绝不调终止闭包");
+    }
+
+    #[test]
+    fn orphan_watch_kill_identity_and_time_guard() {
+        let start = 1_700_000_000_000i64;
+        // 正例：同名（含路径分隔符与大小写差异）+ pid/state 匹配 + 创建时间接近
+        assert!(is_killable_orphan_watch("rw-agent-cli.exe", r"C://app//rw-agent-cli.exe", Some(start + 1000), start, true));
+        assert!(is_killable_orphan_watch("rw-agent-cli.exe", "C:/app/RW-Agent-CLI.EXE", Some(start), start, true));
+        assert!(is_killable_orphan_watch("rw-agent-cli.exe", "rw-agent-cli.exe", None, start, true));
+        // 创建时间允许 10s 误差边界
+        assert!(is_killable_orphan_watch("rw-agent-cli.exe", "rw-agent-cli.exe", Some(start - 10_000), start, true));
+        // started_ms <= 0 时不启用时间校验但仍须过镜像名
+        assert!(is_killable_orphan_watch("rw-agent-cli.exe", "rw-agent-cli.exe", Some(1), 0, true));
+        // 反例：别的程序（PID 复用为 chrome/bash）一律拒绝
+        assert!(!is_killable_orphan_watch("rw-agent-cli.exe", r"C://Program Files//Google//chrome.exe", Some(start), start, true));
+        assert!(!is_killable_orphan_watch("rw-agent-cli.exe", r"D://Git//bash.exe", Some(start), start, true));
+        // 反例：空路径（镜像查询失败）拒绝
+        assert!(!is_killable_orphan_watch("rw-agent-cli.exe", "", Some(start), start, true));
+        // 反例：创建时间早于 status.started_ms 超 10s（旧进程残留/复用）拒绝
+        assert!(!is_killable_orphan_watch("rw-agent-cli.exe", "rw-agent-cli.exe", Some(start - 10_001), start, true));
+        // 反例：started_ms<=0 也不能放行非目标镜像
+        assert!(!is_killable_orphan_watch("rw-agent-cli.exe", "chrome.exe", Some(1), 0, true));
+        // 反例：pid / state 不匹配拒绝
+        assert!(!is_killable_orphan_watch("rw-agent-cli.exe", "rw-agent-cli.exe", Some(start), start, false));
     }
 
     #[test]

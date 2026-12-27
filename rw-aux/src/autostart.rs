@@ -2,6 +2,7 @@
 //!
 //! - 用户级（HKCU）不需要管理员权限；
 //! - 默认值名 `room-watch`，默认命令指向当前目录的 `rw-agent-cli.exe start`（找不到则当前 exe）；
+//! - Run 与计划任务看门狗命令解耦：`enable_all_split` 可分别指定，原 `enable_all` 用同一命令；
 //! - 直接用 advapi32 注册表 API（不引入 `winreg`/`windows` 新依赖，离线可编译）；
 //! - 测试用 `--key HKCU\Software\room-watch-autostart-test`，**自动化验证不改真实 Run 键**；
 //!   真实 `--status` 只读。
@@ -38,9 +39,21 @@ pub struct DisableReport {
 }
 
 /// enable：写 HKCU Run（失败即 Err）+ 注册看门狗计划任务（失败降级，不影响整体 ok）。
+/// Run 与看门狗使用同一 `command`（兼容旧调用方）。
 pub fn enable_all(subkey: &str, value_name: &str, command: &str) -> Result<AutostartStatus, String> {
-    enable(subkey, value_name, command)?;
-    let (watchdog_enabled, watchdog_error) = match crate::watchdog::install_task(command) {
+    enable_all_split(subkey, value_name, command, command)
+}
+
+/// enable 解耦版：Run 写 `run_command`（通常是托盘 UI 命令），看门狗计划任务跑 `watchdog_command`
+/// （通常是 agent `--if-desired` 拉起命令）；看门狗安装失败仍降级为 `watchdog_error`。
+pub fn enable_all_split(
+    subkey: &str,
+    value_name: &str,
+    run_command: &str,
+    watchdog_command: &str,
+) -> Result<AutostartStatus, String> {
+    enable(subkey, value_name, run_command)?;
+    let (watchdog_enabled, watchdog_error) = match crate::watchdog::install_task(watchdog_command) {
         Ok(()) => (true, None),
         Err(e) => (false, Some(e)),
     };
@@ -48,7 +61,7 @@ pub fn enable_all(subkey: &str, value_name: &str, command: &str) -> Result<Autos
         key: format!("HKCU\\{subkey}"),
         value_name: value_name.to_string(),
         enabled: true,
-        command: Some(command.to_string()),
+        command: Some(run_command.to_string()),
         watchdog_enabled,
         watchdog_task: crate::watchdog::WATCHDOG_TASK_NAME.to_string(),
         watchdog_error,
