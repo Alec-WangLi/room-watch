@@ -27,6 +27,26 @@ export function shouldOpenPersonDetail(target: ClosestLike): boolean {
   return true;
 }
 
+export function personDetailHasCluster(d: { personId: number; clusterId: number }): boolean {
+  return d.personId > 0 && d.clusterId > 0;
+}
+
+export function peopleSummaryText(
+  otherCount: number,
+  ownerRegistered: boolean,
+  ownerName?: string | null,
+  pendingCount = 0,
+): string {
+  let base: string;
+  if (ownerRegistered) {
+    const trimmed = ownerName && ownerName.trim() ? `（${ownerName.trim()}）` : '';
+    base = `其他人物 ${otherCount} 位 · 本人 1 位${trimmed}`;
+  } else {
+    base = `其他人物 ${otherCount} 位 · 本人尚未注册`;
+  }
+  return pendingCount > 0 ? `${base} · 待辨认 ${pendingCount}` : base;
+}
+
 export function mergeTargetOptions(
   people: MergePersonLike[],
   currentPersonId: number,

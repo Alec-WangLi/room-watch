@@ -1,10 +1,10 @@
-# room-watch 使用说明（Windows x64 · 0.2.8）
+# room-watch 使用说明（Windows x64 · 0.2.9）
 
 本目录是自包含的绿色版：解压到一个**纯英文、无空格的目录**（例如 `D:\room-watch`）即可使用，无需安装、无需管理员权限、无需联网。
 
 ## 0. 安装版（setup.exe）
 
-如果您拿到的是 `room-watch-0.2.8-setup.exe` 安装程序（而不是绿色 zip）：
+如果您拿到的是 `room-watch-0.2.9-setup.exe` 安装程序（而不是绿色 zip）：
 
 - **安装**：双击 `setup.exe`。本程序没有代码签名证书，Windows SmartScreen 可能提示「未知发布者」——点「更多信息」→「仍要运行」。然后一路「下一步」：
   - **选择安装目录**：默认 `%LOCALAPPDATA%\Programs\room-watch`（当前用户目录，**不需要管理员权限**），可改成任意您有写入权限的目录（例如 `D:\room-watch`）。
@@ -13,7 +13,7 @@
 - **数据位置**：安装版的程序装在安装目录，运行数据固定在 `%LOCALAPPDATA%\room-watch`（`config.yaml`、`config.local.yaml`、`data\`、`var\`）。程序与数据分离，升级或重装不会丢失配置、人物与抓拍。安装版首次启动会按安装目录自动生成带正确模型路径的 `config.yaml`。
 - **升级**：先关闭正在运行的程序（安装器也会检测并询问是否自动关闭；静默安装会直接结束 `rw-app.exe` / `rw-agent-cli.exe` 后继续），运行新版 `setup.exe`，默认沿用上次安装目录（也可改），覆盖程序文件即可；`%LOCALAPPDATA%\room-watch` 中的数据不受影响。安装/升级收尾时，若您此前**期望监控运行**（监控在跑或未被主动停止），安装器会自动把监控重新拉起，无需手动启动；若您主动停止过监控，则不会被自动拉起。
 - **卸载**：Windows「设置 → 应用 → 已安装的应用」找到 **room-watch 房间进入抓拍** → 卸载；或运行安装目录里的 `uninstall.exe`。卸载会移除程序文件、快捷方式、卸载项并关闭开机自启，随后询问「是否同时删除配置、人物与抓拍数据？」，**默认「否」保留** `%LOCALAPPDATA%\room-watch`。静默卸载 `uninstall.exe /S` 同样保留数据。
-- **静默安装**（批处理/脚本）：`room-watch-0.2.8-setup.exe /S /D=D:\room-watch`（`/D=` 必须是最后一个参数且不带引号）。
+- **静默安装**（批处理/脚本）：`room-watch-0.2.9-setup.exe /S /D=D:\room-watch`（`/D=` 必须是最后一个参数且不带引号）。
 - **从旧便携版迁移**：把旧目录的 `config.local.yaml`、`data\`、`var\` 复制到 `%LOCALAPPDATA%\room-watch`（没有就先创建该目录）。`config.yaml` 不需要复制——安装版会自动生成带正确模型路径的配置（若您改过旧 `config.yaml` 中的非模型参数，请自行比对合并）。
 - **更新方式**：界面「设置 → 系统 → 检查更新」会联网检查 GitHub Releases 上的新版本；发现新版本后可一键下载并安装——下载完成后**静默安装**（`/S`），装完自动重启 room-watch，快捷方式与数据都会保留（也可以继续手动下载新版 `setup.exe` 覆盖安装）。
 

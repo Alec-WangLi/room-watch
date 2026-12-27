@@ -2,7 +2,7 @@
 
 **Windows 桌面端 · 本地运行的房间进入抓拍与提醒工具**。摄像头对着房间入口，有人进来时先判断「是不是本人」，再决定是悄悄存证，还是把抓拍和录像推给您。
 
-[![release](https://img.shields.io/badge/release-v0.2.8-0a84ff)](https://github.com/Alec-WangLi/room-watch/releases)
+[![release](https://img.shields.io/badge/release-v0.2.9-0a84ff)](https://github.com/Alec-WangLi/room-watch/releases)
 [![license](https://img.shields.io/badge/license-AGPL--3.0-30d158)](LICENSE)
 [![platform](https://img.shields.io/badge/platform-Windows%20x64-6e6e73)](#系统要求与限制)
 [![stack](https://img.shields.io/badge/stack-Rust%20%2B%20Tauri%202-ff9f0a)](Cargo.toml)
@@ -53,11 +53,11 @@ room-watch 是一个装在自己电脑上的房间看护小工具：把摄像头
 
 **设置页**：分组标题 + 一行描述，左标签右控件的双列行，自制开关、数字与下拉控件，每组一个「保存」按钮；webhook 等凭据只显示掩码（`key=***`），留空不会覆盖已有值。
 
-> 以上配图为合成演示数据渲染的界面示意（样式取自 0.2.8 的真实界面，非实际运行截图）：角色名只有「本人 / 家人 / 访客 / 陌生人 / 示例成员 A」，时间为 2026-01-01 系列合成时间，摄像头画面为内联 SVG 抽象占位，不含任何真实用户影像、姓名、路径或凭据。
+> 以上配图为合成演示数据渲染的界面示意（样式取自 0.2.9 的真实界面，非实际运行截图）：角色名只有「本人 / 家人 / 访客 / 陌生人 / 示例成员 A」，时间为 2026-01-01 系列合成时间，摄像头画面为内联 SVG 抽象占位，不含任何真实用户影像、姓名、路径或凭据。
 
 ## 快速开始
 
-1. 打开 [Releases](https://github.com/Alec-WangLi/room-watch/releases)，下载 `room-watch-0.2.8-setup.exe`（安装版）或 `room-watch-0.2.8-win-x64.zip`（绿色版）。
+1. 打开 [Releases](https://github.com/Alec-WangLi/room-watch/releases)，下载 `room-watch-0.2.9-setup.exe`（安装版）或 `room-watch-0.2.9-win-x64.zip`（绿色版）。
 2. **安装版**：双击 `setup.exe`。本程序**没有代码签名**，Windows SmartScreen 可能提示「未知发布者」→ 点「更多信息」→「仍要运行」。默认安装到 `%LOCALAPPDATA%\Programs\room-watch`，不需要管理员权限；「创建桌面快捷方式」默认不勾选。
    **绿色版**：解压到纯英文、无空格的目录（例如 `D:\room-watch`），双击 `rw-app.exe`。Windows 10 若缺 WebView2，请先装 Microsoft Edge WebView2 Runtime。
 3. 首次启动会打开 **5 步使用指导**：欢迎 → 摄像头（选择设备并测试画面）→ 通知（填企业微信机器人 webhook 或其它渠道）→ 本人识别（用摄像头现场拍一张注册本人）→ 完成。之后在「设置 → 系统 → 重新打开使用指导」可再次进入。
@@ -132,15 +132,15 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\build-dist.ps1
 
 # NSIS 安装器：基于上面 stage 目录编译 setup.exe 并写 .sha256
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts\build-installer.ps1
-# 可附带参数：-Version 0.2.8  -Stage <stage 目录>  -NsisDir <含 makensis.exe 的目录>  -OutFile <setup.exe>  -SkipChecks
+# 可附带参数：-Version 0.2.9  -Stage <stage 目录>  -NsisDir <含 makensis.exe 的目录>  -OutFile <setup.exe>  -SkipChecks
 ```
 
 要点与踩坑（细节见脚本注释与 [`scripts/USAGE.md`](scripts/USAGE.md)）：
 
-- 产物写到仓库**上一级**目录 `dist/`：`room-watch-0.2.8-win-x64/` 目录（约 530 MB，其中 `ffmpeg.exe` 约 222 MB）+ 同名 zip（约 310 MB）+ `room-watch-0.2.8-setup.exe`（约 275 MB）。
+- 产物写到仓库**上一级**目录 `dist/`：`room-watch-0.2.9-win-x64/` 目录（约 530 MB，其中 `ffmpeg.exe` 约 222 MB）+ 同名 zip（约 310 MB）+ `room-watch-0.2.9-setup.exe`（约 275 MB）。
 - `rw-app` release 构建必须带 `CARGO_PROFILE_RELEASE_LTO=false CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16` 与 `-j 1`，否则可能崩溃（0xc0000005）。
 - `scripts/installer/room-watch.nsi` 含中文字面量，**必须保持 UTF-8 带 BOM**；`makensis` 用便携版即可，无需安装系统组件、无需管理员。
-- 静默安装：`room-watch-0.2.8-setup.exe /S /D=D:\room-watch`（`/D=` 必须是最后一个参数且不带引号）；静默卸载：`<安装目录>\uninstall.exe /S`（保留用户数据）。
+- 静默安装：`room-watch-0.2.9-setup.exe /S /D=D:\room-watch`（`/D=` 必须是最后一个参数且不带引号）；静默卸载：`<安装目录>\uninstall.exe /S`（保留用户数据）。
 - 卸载器按**可执行文件路径**判断进程归属，只结束安装目录下的 `rw-app.exe` / `rw-agent-cli.exe`，不会误杀别的目录里的绿色版；并且不做 `RMDir /r`，只删自己装进去的文件。
 - 仓库不含 `.cargo/config.toml`：若仓库路径含中文导致 GNU `dlltool` 失败，可在本地自行创建并把 `target-dir` 指向工作区外。
 

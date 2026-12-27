@@ -240,6 +240,106 @@ pub fn get_person_detail_impl(state: &AppState, person_id: i64, cluster_id: i64)
     })
 }
 
+/// 无人物簇的本人详情：直接读 owner 模板与 outbox 的 owner_enter 事件，绝不打开 vision.db。
+pub fn get_owner_detail_impl(state: &AppState) -> Result<PersonDetailDto, String> {
+    let cfg = load_config_with_root(&state.config_path, Some(&state.root)).unwrap_or_default();
+    let tpl_path = template_path(state, &cfg);
+    let file = load_template_file(&tpl_path).unwrap_or_default();
+    let owner_name = file
+        .templates
+        .iter()
+        .find(|t| t.kind == "owner")
+        .map(|t| t.name.clone())
+        .ok_or_else(|| "本人尚未注册识别模板".to_string())?;
+    let matched: Vec<&TemplateEntry> = file
+        .templates
+        .iter()
+        .filter(|t| t.kind == "owner" && t.name == owner_name)
+        .collect();
+    let template_count = matched.len();
+    let template_kinds: Vec<String> = matched
+        .iter()
+        .map(|t| t.kind.clone())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+
+    let mut hits = 0i64;
+    let mut first_seen = 0i64;
+    let mut last_seen = 0i64;
+    let mut all_samples: Vec<PersonSampleDto> = Vec::new();
+    let outbox_path = state.paths.outbox_db();
+    if outbox_path.is_file() {
+        let conn = Connection::open_with_flags(&outbox_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .map_err(|e| format!("打开事件库失败：{e}"))?;
+        conn.busy_timeout(Duration::from_millis(2000))
+            .map_err(|e| format!("设置事件库超时失败：{e}"))?;
+        let (c, f, l): (i64, i64, i64) = conn
+            .query_row(
+                "SELECT COUNT(*), COALESCE(MIN(ts_ms),0), COALESCE(MAX(ts_ms),0) FROM events WHERE kind = 'owner_enter'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .map_err(|e| format!("查询本人事件统计失败：{e}"))?;
+        hits = c;
+        first_seen = f;
+        last_seen = l;
+
+        let mut rows_out = Vec::new();
+        {
+            let mut stmt = conn
+                .prepare("SELECT id, ts_ms, snapshot_path FROM events WHERE kind = 'owner_enter' AND snapshot_path IS NOT NULL ORDER BY ts_ms DESC, id DESC")
+                .map_err(|e| format!("查询本人抓拍事件失败：{e}"))?;
+            let rows = stmt
+                .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?)))
+                .map_err(|e| format!("读取本人抓拍事件失败：{e}"))?;
+            for r in rows {
+                rows_out.push(r.map_err(|e| format!("读取本人抓拍事件失败：{e}"))?);
+            }
+        }
+        let mut seen = std::collections::HashSet::new();
+        for (event_id, ts_ms, raw) in rows_out {
+            if !Path::new(&raw).is_file() {
+                continue;
+            }
+            let Some(safe) = state.safe_media(&raw) else { continue };
+            let key = norm_path_key(&raw);
+            if !seen.insert(key) {
+                continue;
+            }
+            all_samples.push(PersonSampleDto {
+                face_path: safe,
+                quality: 0.0,
+                source: "本人事件抓拍".to_string(),
+                created_at: ts_ms,
+                is_best_face: false,
+                event_id: Some(event_id),
+            });
+        }
+    }
+
+    let sample_total = all_samples.len();
+    all_samples.truncate(MAX_SAMPLES);
+    let best_face_path = all_samples.first().map(|s| s.face_path.clone());
+    Ok(PersonDetailDto {
+        person_id: 0,
+        cluster_id: 0,
+        name: owner_name.clone(),
+        raw_name: Some(owner_name),
+        kind: "owner".to_string(),
+        kind_category: "owner".to_string(),
+        hits,
+        first_seen,
+        last_seen,
+        best_face_path,
+        avatar_locked: false,
+        sample_total,
+        samples: all_samples,
+        template_count,
+        template_kinds,
+    })
+}
+
 pub fn set_person_avatar_impl(
     state: &AppState,
     person_id: i64,

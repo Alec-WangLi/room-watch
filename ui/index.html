@@ -252,7 +252,7 @@
           <div class="avatar pd-avatar" id="pd-avatar"></div>
           <div class="pd-head-text">
             <div class="pd-title-row"><b id="pd-display-name">人物详情</b><span class="chip gray" id="pd-kind-chip">人物</span></div>
-            <div class="pd-name-edit">
+            <div class="pd-name-edit" id="pd-name-edit">
               <input id="pd-name-input" type="text" maxlength="32" autocomplete="off" placeholder="输入人物称呼">
               <button class="btn small" type="button" id="pd-name-save" data-action="pd-save-name">保存名称</button>
             </div>
@@ -264,7 +264,7 @@
       </section>
 
       <section class="pd-section" id="pd-samples-section">
-        <div class="pd-section-head"><h3>头像与样本照片</h3><span class="muted" id="pd-sample-count"></span></div>
+        <div class="pd-section-head"><h3 id="pd-samples-title">头像与样本照片</h3><span class="muted" id="pd-sample-count"></span></div>
         <label class="pd-check-row"><input type="checkbox" id="pd-avatar-lock"><span>锁定当前头像（自动抓拍不覆盖）</span></label>
         <p class="muted pd-hint" id="pd-sample-hint"></p>
         <div class="pd-sample-grid" id="pd-sample-grid"><div class="loading-block">正在加载…</div></div>

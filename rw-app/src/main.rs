@@ -172,6 +172,16 @@ async fn get_person_detail(
 }
 
 #[tauri::command]
+async fn get_owner_detail(
+    state: State<'_, AppState>,
+) -> Result<rw_app::people::PersonDetailDto, String> {
+    let st = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || rw_app::people::get_owner_detail_impl(&st))
+        .await
+        .map_err(|e| format!("本人详情查询异常：{e}"))?
+}
+
+#[tauri::command]
 async fn set_person_avatar(
     state: State<'_, AppState>,
     person_id: i64,
@@ -606,6 +616,7 @@ fn main() {
             list_people,
             mark_person,
             get_person_detail,
+            get_owner_detail,
             set_person_avatar,
             rename_person,
             merge_person,

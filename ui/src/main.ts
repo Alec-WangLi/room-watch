@@ -3,7 +3,7 @@ import { convertFileSrc, invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { getCurrentWindow, type Window as TauriWindow } from '@tauri-apps/api/window';
 import { resolveInitialCollapsed, updateBadgeModel, shouldToastAutoUpdate } from './sidebar-state';
-import { shouldOpenPersonDetail, mergeTargetOptions, renderPreviewText, personRequestKey, shouldCloseDrawerAfterAction } from './person-detail-state';
+import { shouldOpenPersonDetail, mergeTargetOptions, renderPreviewText, personRequestKey, shouldCloseDrawerAfterAction, personDetailHasCluster, peopleSummaryText } from './person-detail-state';
 import {
   buildBackendEventFilter, isDateOrderValid, pageSelectionState, toggleManyIds,
   buildDeleteConfirmText, sumDeleteSummaries,
@@ -1486,15 +1486,16 @@ function renderPeople(): void {
   const hasOwnerCard = people.some((p) => p.kind === 'owner');
   if (owner?.registered && !hasOwnerCard && (f === 'all' || f === 'owner')) {
     const initial = (owner.name || '本').slice(0, 1).toUpperCase();
-    cards.push(`<div class="card person" data-kind="owner">
+    cards.push(`<div class="card person" data-kind="owner" data-owner-card="1" style="cursor:pointer">
       <div class="person-head">
         <div class="avatar">${esc(initial)}</div>
         <div>
-          <p class="name">${esc(owner.name || '本人')}</p>
+          <p class="name">${esc(owner.name || '本人')}<span class="pd-card-more">详情 ›</span></p>
           <p class="sub">已注册 · ${owner.templates_count} 个模板（含暗光模板）</p>
         </div>
       </div>
       <div class="chips"><span class="chip green">本人</span></div>
+      <div class="btn-row"><button class="btn ghost small" type="button" data-action="open-owner-detail">照片与语音设置</button></div>
     </div>`);
   }
   people.forEach((p, idx) => {
@@ -1522,9 +1523,10 @@ function renderPeople(): void {
   }
 
   const pending = people.filter((p) => p.kind === 'stranger').length;
+  const nonOwnerPeopleCount = people.filter((p) => p.kind !== 'owner').length;
   el.innerHTML = `<div class="people-toolbar">
       <div class="seg" id="people-seg">${seg}</div>
-      <span class="muted">共 ${people.length} 位${owner?.registered ? ` · 本人：${esc(owner.name || '已注册')}` : ' · 本人尚未注册'}${pending > 0 ? ` · 待辨认 ${pending}` : ''}</span>
+      <span class="muted">${esc(peopleSummaryText(nonOwnerPeopleCount, Boolean(owner?.registered), owner?.name, pending))}</span>
       <span class="spacer"></span>
       <button class="btn small" type="button" data-action="refresh-people">刷新</button>
     </div>
@@ -3582,26 +3584,46 @@ function renderPersonDetail(d: PersonDetailDto, opts?: { refreshInputs?: boolean
     av.textContent = initial;
   }
 
+  const hasCluster = personDetailHasCluster(d);
   const nameInput = $('pd-name-input') as HTMLInputElement;
   if (refreshInputs) nameInput.value = d.rawName || '';
-  $('pd-stats-text').textContent = `类别：${chip.text} · 累计出现 ${d.hits} 次`;
-  $('pd-time-text').textContent = `首次出现：${fmtFull(d.firstSeen)} · 最近出现：${fmtFull(d.lastSeen)}`;
-  $('pd-template-text').textContent = `识别模板 ${d.templateCount} 条${d.templateKinds.length ? `（${d.templateKinds.join('、')}）` : ''}；模板库存储特征向量，下方为该人物积累的样本照片`;
 
+  ($('pd-name-edit') as HTMLElement).style.display = hasCluster ? '' : 'none';
   const lockEl = $('pd-avatar-lock') as HTMLInputElement;
+  const lockLabel = lockEl.closest('label');
+  if (lockLabel) lockLabel.style.display = hasCluster ? '' : 'none';
+  ($('pd-merge-section') as HTMLElement).style.display = hasCluster ? '' : 'none';
+  ($('pd-more-section') as HTMLElement).style.display = hasCluster ? '' : 'none';
+  $('pd-samples-title').textContent = hasCluster ? '头像与样本照片' : '本人照片';
+
+  if (hasCluster) {
+    $('pd-stats-text').textContent = `类别：${chip.text} · 累计出现 ${d.hits} 次`;
+    $('pd-time-text').textContent = `首次出现：${fmtFull(d.firstSeen)} · 最近出现：${fmtFull(d.lastSeen)}`;
+    $('pd-template-text').textContent = `识别模板 ${d.templateCount} 条${d.templateKinds.length ? `（${d.templateKinds.join('、')}）` : ''}；模板库存储特征向量，下方为该人物积累的样本照片`;
+  } else {
+    $('pd-stats-text').textContent = `本人（模板识别身份） · 关联抓拍 ${d.hits} 次`;
+    $('pd-time-text').textContent = d.lastSeen > 0 ? `最近抓拍：${fmtFull(d.lastSeen)}` : '模板身份已注册 · 暂无关联抓拍事件';
+    $('pd-template-text').textContent = `识别模板 ${d.templateCount} 条；下方展示本人历史抓拍事件中的照片（从新到旧）`;
+  }
+
   lockEl.checked = Boolean(d.avatarLocked);
   lockEl.disabled = !d.bestFacePath;
 
   $('pd-sample-count').textContent =
     d.sampleTotal > d.samples.length ? `共 ${d.sampleTotal} 张，最多展示前 500 张（已展示 ${d.samples.length} 张）` : `共 ${d.sampleTotal} 张，展示 ${d.samples.length} 张`;
-  $('pd-sample-hint').textContent = '点击缩略图查看大图；「设为头像」会设为当前头像并自动锁定。';
+  $('pd-sample-hint').textContent = hasCluster
+    ? '点击缩略图查看大图；「设为头像」会设为当前头像并自动锁定。'
+    : '点击缩略图查看大图；照片来自本人事件的抓拍快照。';
   const grid = $('pd-sample-grid');
   if (!d.samples.length) {
-    grid.innerHTML = '<div class="empty muted">暂无关联样本照片（可在抓拍后或标记后查看）</div>';
+    grid.innerHTML = hasCluster
+      ? '<div class="empty muted">暂无关联样本照片（可在抓拍后或标记后查看）</div>'
+      : '<div class="empty muted">暂无本人抓拍照片（监控识别到本人进入并保存抓拍后会显示在这里）</div>';
   } else {
     grid.innerHTML = d.samples
-      .map(
-        (s, i) => `<div class="pd-sample-card${s.isBestFace ? ' is-best' : ''}" data-pd-sample-card="1">
+      .map((s, i) =>
+        hasCluster
+          ? `<div class="pd-sample-card${s.isBestFace ? ' is-best' : ''}" data-pd-sample-card="1">
           <button class="pd-sample-thumb" type="button" data-action="pd-preview-photo" data-index="${i}" title="点击查看大图">
             <img src="${esc(src(s.facePath))}" alt="样本照片 ${i + 1}" loading="lazy" data-pd-sample-img="1">
             <span class="pd-img-fallback" hidden>文件已不存在</span>
@@ -3611,6 +3633,13 @@ function renderPersonDetail(d: PersonDetailDto, opts?: { refreshInputs?: boolean
             <span class="muted">质量 ${s.quality.toFixed(2)}</span>
           </div>
           <button class="btn small${s.isBestFace ? '' : ' primary'}" type="button" data-action="pd-set-avatar" data-face-path="${esc(s.facePath)}">设为头像</button>
+        </div>`
+          : `<div class="pd-sample-card" data-pd-sample-card="1">
+          <button class="pd-sample-thumb" type="button" data-action="pd-preview-photo" data-index="${i}" title="点击查看大图">
+            <img src="${esc(src(s.facePath))}" alt="本人照片 ${i + 1}" loading="lazy" data-pd-sample-img="1">
+            <span class="pd-img-fallback" hidden>文件已不存在</span>
+          </button>
+          <div class="pd-sample-meta"><span class="muted">${esc(s.source || '本人事件抓拍')}</span></div>
         </div>`,
       )
       .join('');
@@ -3702,6 +3731,52 @@ async function openPersonDetail(personId: number, clusterId: number): Promise<vo
   } catch (e) {
     if (seq !== PD.requestSeq || PD.currentPersonKey !== key || $('person-drawer').hidden) return;
     $('pd-display-name').textContent = '人物详情加载失败';
+    $('pd-sample-grid').innerHTML = `<div class="error-block">${esc(String(e))}</div>`;
+    $('pd-voice-status').textContent = '';
+  }
+}
+
+async function openOwnerDetail(): Promise<void> {
+  const seq = ++PD.requestSeq;
+  const key = 'owner:' + personRequestKey(0, 0);
+  PD.currentPersonKey = key;
+  PD.detail = null;
+  PD.voiceRule = null;
+  closePersonPhotoPreview();
+  $('person-drawer').hidden = false;
+  $('pd-display-name').textContent = '正在加载…';
+  $('pd-stats-text').textContent = '本人（模板识别身份）';
+  $('pd-time-text').textContent = '';
+  $('pd-template-text').textContent = '正在加载识别模板与本人照片…';
+  $('pd-sample-grid').innerHTML = '<div class="loading-block">正在加载样本…</div>';
+  $('pd-sample-count').textContent = '';
+  ($('pd-merge-target') as HTMLSelectElement).innerHTML = '';
+  $('pd-merge-hint').textContent = '';
+  ($('pd-merge-submit') as HTMLButtonElement).disabled = true;
+  $('pd-voice-status').textContent = '正在加载语音规则…';
+
+  try {
+    const preSelector: VoiceSelector = {
+      name: (S.people?.owner?.name || '').trim() || '本人',
+      kind: 'owner',
+      clusterId: null,
+    };
+    const [d, initialView] = await Promise.all([
+      invoke<PersonDetailDto>('get_owner_detail', {}),
+      invoke<PersonVoiceRuleView>('get_person_voice_rule', preSelector),
+    ]);
+    if (seq !== PD.requestSeq || PD.currentPersonKey !== key || $('person-drawer').hidden) return;
+    const selector = personVoiceSelector(d);
+    const view =
+      JSON.stringify(selector) === JSON.stringify(preSelector)
+        ? initialView
+        : await invoke<PersonVoiceRuleView>('get_person_voice_rule', selector);
+    if (seq !== PD.requestSeq || PD.currentPersonKey !== key || $('person-drawer').hidden) return;
+    PD.voiceRule = view;
+    renderPersonDetail(d, { refreshInputs: true });
+  } catch (e) {
+    if (seq !== PD.requestSeq || PD.currentPersonKey !== key || $('person-drawer').hidden) return;
+    $('pd-display-name').textContent = '本人详情加载失败';
     $('pd-sample-grid').innerHTML = `<div class="error-block">${esc(String(e))}</div>`;
     $('pd-voice-status').textContent = '';
   }
@@ -4661,6 +4736,8 @@ function initEvents(): void {
         const pid = Number(card.dataset.personId || '0');
         const cid = Number(card.dataset.clusterId || '0');
         if (pid > 0 && cid > 0) void openPersonDetail(pid, cid);
+      } else if (target.closest('[data-owner-card]') && shouldOpenPersonDetail(target)) {
+        void openOwnerDetail();
       }
       return;
     }
@@ -4691,6 +4768,8 @@ function initEvents(): void {
       }
     } else if (action === 'refresh-people') {
       void refreshPeopleRelated();
+    } else if (action === 'open-owner-detail') {
+      void openOwnerDetail();
     } else if (action === 'close-person-drawer') {
       closePersonDetail();
     } else if (action === 'close-person-preview') {
