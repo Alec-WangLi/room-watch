@@ -39,6 +39,7 @@ fn cli_autostart_status_is_readonly() {
         .args([
             "autostart",
             "--status",
+            "--registry-only",
             "--key",
             r"HKCU\Software\room-watch-autostart-test",
             "--value-name",
@@ -53,7 +54,8 @@ fn cli_autostart_status_is_readonly() {
     assert!(stdout.contains("\"enabled\":false"), "{stdout}");
     // F7-B1：status 兼容旧字段，新增看门狗任务字段
     assert!(stdout.contains("\"watchdog_enabled\":"), "{stdout}");
-    assert!(stdout.contains("\"watchdog_task\":\"room-watch-watchdog\""), "{stdout}");
+    assert!(stdout.contains("\"watchdog_queried\":false"), "{stdout}");
+    assert!(stdout.contains("\"watchdog_task\":\"room-watch-watchdog-test-"), "{stdout}");
 }
 
 /// `say` 在 voice.enabled=false 时清晰失败（不启动音频链）。
@@ -73,4 +75,43 @@ fn cli_say_reports_disabled_clearly() {
     assert!(stdout.contains("\"ok\":false"), "{stdout}");
     assert!(stderr.contains("voice.enabled: false") || stdout.contains("voice.enabled: false"), "stdout={stdout} stderr={stderr}");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `autostart --registry-only` 真实二进制往返：只碰独立测试 HKCU 子键，绝不触计划任务。
+#[test]
+fn cli_autostart_registry_only_roundtrip_on_test_key() {
+    let suffix = std::process::id();
+    let subkey = format!(r"Software\room-watch-autostart-test-rt-{suffix}");
+    let full_key = format!("HKCU\\{subkey}");
+    let value = "room-watch-test";
+    let cmd = r#""C:\Program Files\room-watch\rw-app.exe" --tray"#;
+    let _ = rw_aux::autostart::disable(&subkey, value);
+    let _ = rw_aux::autostart::delete_key(&subkey);
+
+    let run_cli = |args: &[&str]| -> serde_json::Value {
+        let out = Command::new(env!("CARGO_BIN_EXE_rw-aux-cli"))
+            .args(args)
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+        assert!(out.status.success(), "args={args:?} stdout={stdout} stderr={}", String::from_utf8_lossy(&out.stderr));
+        let v: serde_json::Value = serde_json::from_str(&stdout).unwrap_or_else(|e| panic!("JSON 解析失败 {e}: {stdout}"));
+        assert_eq!(v["watchdog_queried"], serde_json::json!(false), "{v}");
+        v
+    };
+
+    let v1 = run_cli(&["autostart", "--enable", "--registry-only", "--key", &full_key, "--value-name", value, "--command", cmd, "--json"]);
+    assert_eq!(v1["ok"], serde_json::json!(true), "{v1}");
+    assert_eq!(v1["enabled"], serde_json::json!(true), "{v1}");
+
+    let v2 = run_cli(&["autostart", "--status", "--registry-only", "--key", &full_key, "--value-name", value, "--json"]);
+    assert_eq!(v2["enabled"], serde_json::json!(true), "{v2}");
+    assert_eq!(v2["command"], serde_json::json!(cmd), "{v2}");
+
+    let v3 = run_cli(&["autostart", "--disable", "--registry-only", "--key", &full_key, "--value-name", value, "--json"]);
+    assert_eq!(v3["ok"], serde_json::json!(true), "{v3}");
+    assert_eq!(v3["enabled"], serde_json::json!(false), "{v3}");
+
+    assert!(rw_aux::autostart::query(&subkey, value).unwrap().is_none());
+    let _ = rw_aux::autostart::delete_key(&subkey);
 }

@@ -8,6 +8,10 @@ pub mod templates {
     pub const OWNER: &str = "本人进入房间";
     pub const KNOWN: &str = "{name}进入房间";
     pub const KNOWN_FALLBACK: &str = "已知人物进入房间";
+    pub const FAMILY: &str = "{name}（家人）进入房间";
+    pub const FAMILY_FALLBACK: &str = "家人进入房间";
+    pub const GUEST: &str = "{name}（访客）进入房间";
+    pub const GUEST_FALLBACK: &str = "访客进入房间";
     pub const STRANGER: &str = "陌生人进入房间（第 {hits} 次出现）";
     pub const STRANGER_PROMPT: &str = "这个陌生人已出现 {hits} 次，是否标记身份？";
     pub const BLOCKED: &str = "已拉黑人员进入房间";
@@ -15,11 +19,15 @@ pub mod templates {
 }
 
 /// 识别判定 → 人物类别（`Decision::Match` 需要调用方给出命中的 `PersonKind`）。
+///
+/// 安全约束：低置信相似度落入 `[low, high)` 区间时判定为 `Decision::Uncertain`，
+/// 不得继承本人（Owner）、拉黑（Blocked）、忽略（Ignored）或熟人（Known）等模板类别，
+/// 一律返回 `PersonKind::Stranger`，交由陌生人聚类、录像与通知策略处理。
 pub fn resolve_kind(decision: Decision, matched: Option<PersonKind>) -> PersonKind {
     match decision {
         Decision::Match => matched.unwrap_or(PersonKind::Owner),
         Decision::Stranger => PersonKind::Stranger,
-        Decision::Uncertain => matched.unwrap_or(PersonKind::Stranger),
+        Decision::Uncertain => PersonKind::Stranger,
     }
 }
 
@@ -66,6 +74,8 @@ pub fn compose_enter(sig: &EnterSignal<'_>) -> PolicyOutput {
     let label = match sig.kind {
         PersonKind::Owner => "owner",
         PersonKind::Known => "known",
+        PersonKind::Family => "family",
+        PersonKind::Guest => "guest",
         PersonKind::Stranger => "stranger",
         PersonKind::Blocked => "blocked",
         PersonKind::Ignored => "ignored",
@@ -96,6 +106,40 @@ pub fn compose_enter(sig: &EnterSignal<'_>) -> PolicyOutput {
                 text,
                 severity: "event".into(),
                 dedup_key: format!("known_enter:{}", sig.ts_ms),
+                event: ev,
+                prompt_event: None,
+                suppressed: false,
+            }
+        }
+        PersonKind::Family => {
+            let name = sig.name.map(|s| s.trim()).filter(|s| !s.is_empty());
+            let text = match name {
+                Some(n) => templates::FAMILY.replace("{name}", n),
+                None => templates::FAMILY_FALLBACK.to_string(),
+            };
+            let mut ev = base_event(sig.ts_ms, "family_enter", label, sig, sig.hits);
+            ev.name = name.map(|s| s.to_string());
+            PolicyOutput {
+                text,
+                severity: "event".into(),
+                dedup_key: format!("family_enter:{}", sig.ts_ms),
+                event: ev,
+                prompt_event: None,
+                suppressed: true,
+            }
+        }
+        PersonKind::Guest => {
+            let name = sig.name.map(|s| s.trim()).filter(|s| !s.is_empty());
+            let text = match name {
+                Some(n) => templates::GUEST.replace("{name}", n),
+                None => templates::GUEST_FALLBACK.to_string(),
+            };
+            let mut ev = base_event(sig.ts_ms, "guest_enter", label, sig, sig.hits);
+            ev.name = name.map(|s| s.to_string());
+            PolicyOutput {
+                text,
+                severity: "event".into(),
+                dedup_key: format!("guest_enter:{}", sig.ts_ms),
                 event: ev,
                 prompt_event: None,
                 suppressed: false,
@@ -321,5 +365,61 @@ mod tests {
         assert_eq!(resolve_kind(Decision::Match, None), PersonKind::Owner);
         assert_eq!(resolve_kind(Decision::Stranger, Some(PersonKind::Known)), PersonKind::Stranger);
         assert_eq!(resolve_kind(Decision::Uncertain, None), PersonKind::Stranger);
+    }
+
+    #[test]
+    fn policy_uncertain_never_inherits_template_kind() {
+        // 低置信分数落入 [low, high) 时不得继承本人/熟人/拉黑/忽略等模板类别
+        for tkind in [
+            PersonKind::Owner,
+            PersonKind::Known,
+            PersonKind::Blocked,
+            PersonKind::Ignored,
+            PersonKind::Stranger,
+        ] {
+            assert_eq!(
+                resolve_kind(Decision::Uncertain, Some(tkind)),
+                PersonKind::Stranger,
+                "Uncertain 不得继承模板类别 {tkind:?}"
+            );
+        }
+        assert_eq!(resolve_kind(Decision::Uncertain, None), PersonKind::Stranger);
+        // Match 与 Stranger 既有契约保持
+        assert_eq!(resolve_kind(Decision::Match, Some(PersonKind::Owner)), PersonKind::Owner);
+        assert_eq!(resolve_kind(Decision::Match, Some(PersonKind::Known)), PersonKind::Known);
+        assert_eq!(resolve_kind(Decision::Match, None), PersonKind::Owner);
+        assert_eq!(resolve_kind(Decision::Stranger, Some(PersonKind::Owner)), PersonKind::Stranger);
+    }
+
+    #[test]
+    fn t4_policy_family_guest_matrix_and_uncertain_stranger() {
+        for (kind, exp_kind, exp_label, exp_supp, prefix) in [
+            (PersonKind::Family, "family_enter", "family", true, "family_enter:"),
+            (PersonKind::Guest, "guest_enter", "guest", false, "guest_enter:"),
+        ] {
+            for (name, exp_text, exp_ev_name) in [
+                (Some(" 妈妈 "), if kind == PersonKind::Family { "妈妈（家人）进入房间" } else { "妈妈（访客）进入房间" }, Some("妈妈")),
+                (None, if kind == PersonKind::Family { "家人进入房间" } else { "访客进入房间" }, None),
+                (Some("   "), if kind == PersonKind::Family { "家人进入房间" } else { "访客进入房间" }, None),
+            ] {
+                let out = compose_enter(&EnterSignal {
+                    ts_ms: 12_345, kind, name, cluster: None, hits: 2, person_id: Some(7),
+                    snapshot_path: Some("a.jpg"), video_path: None,
+                });
+                assert_eq!(out.event.kind, exp_kind);
+                assert_eq!(out.event.label, exp_label);
+                assert_eq!(out.severity, "event");
+                assert_eq!(out.suppressed, exp_supp);
+                assert_eq!(out.dedup_key, format!("{prefix}12345"));
+                assert_eq!(out.text, exp_text);
+                assert_eq!(out.event.name.as_deref(), exp_ev_name);
+                assert!(out.prompt_event.is_none());
+            }
+        }
+        assert_eq!(resolve_kind(Decision::Uncertain, Some(PersonKind::Family)), PersonKind::Stranger);
+        assert_eq!(resolve_kind(Decision::Uncertain, Some(PersonKind::Guest)), PersonKind::Stranger);
+        assert_eq!(resolve_kind(Decision::Uncertain, Some(PersonKind::Owner)), PersonKind::Stranger);
+        assert_eq!(resolve_kind(Decision::Match, Some(PersonKind::Family)), PersonKind::Family);
+        assert_eq!(resolve_kind(Decision::Match, Some(PersonKind::Guest)), PersonKind::Guest);
     }
 }

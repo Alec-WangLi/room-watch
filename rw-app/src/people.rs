@@ -99,7 +99,7 @@ fn open_vision_rw(state: &AppState) -> Result<Connection, String> {
 }
 
 fn open_outbox_rw_if_exists(state: &AppState) -> Result<Option<Connection>, String> {
-    let db = state.paths.outbox_db();
+    let db = state.outbox_db();
     if !db.is_file() {
         return Ok(None);
     }
@@ -137,7 +137,7 @@ pub fn get_person_detail_impl(state: &AppState, person_id: i64, cluster_id: i64)
 
     // 先一次性加载 outbox 的 snapshot_path → 最近事件 id 映射，避免 N+1 全表扫
     let mut event_map: HashMap<String, i64> = HashMap::new();
-    let outbox_path = state.paths.outbox_db();
+    let outbox_path = state.outbox_db();
     if outbox_path.is_file() {
         if let Ok(oc) = Connection::open_with_flags(&outbox_path, OpenFlags::SQLITE_OPEN_READ_ONLY) {
             let _ = oc.busy_timeout(Duration::from_millis(5000));
@@ -268,7 +268,7 @@ pub fn get_owner_detail_impl(state: &AppState) -> Result<PersonDetailDto, String
     let mut first_seen = 0i64;
     let mut last_seen = 0i64;
     let mut all_samples: Vec<PersonSampleDto> = Vec::new();
-    let outbox_path = state.paths.outbox_db();
+    let outbox_path = state.outbox_db();
     if outbox_path.is_file() {
         let conn = Connection::open_with_flags(&outbox_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
             .map_err(|e| format!("打开事件库失败：{e}"))?;
@@ -544,17 +544,19 @@ pub fn merge_person_impl(
         return Err("源人物簇不属于源人物".into());
     }
 
+    if matches!(target_kind.as_str(), "ignored" | "blocked") {
+        return Err("不能合并到已忽略或已拉黑的人物".into());
+    }
     let target_display_name = match target_name_opt.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         Some(n) => n.to_string(),
         None => return Err("目标人物尚未标记命名，请先对目标人物「标记身份」命名后再合并".into()),
     };
-    // mark_person_impl 的 TemplateEntry.kind 取自 PersonKind::as_str()（owner→owner，其余非 owner 标记→known）
-    let target_tpl_kind = if target_kind == "owner" { "owner".to_string() } else { "known".to_string() };
-    let target_voice_kind = match target_kind.as_str() {
-        "owner" => "owner".to_string(),
-        "stranger" => "stranger".to_string(),
-        _ => "known".to_string(),
-    };
+    if !matches!(target_kind.as_str(), "owner" | "family" | "guest" | "known") {
+        return Err(format!("合并目标需为已标记身份的人物（本人/家人/访客/熟人），当前 kind={target_kind}"));
+    }
+    // 模板 kind 与语音规则 kind 保持目标 DB 真实 kind，不洗成 known
+    let target_tpl_kind = target_kind.clone();
+    let target_voice_kind = target_kind.clone();
 
     // 在删除源簇之前先查出源人物全部 cluster_id（供语音规则清理与事件归属迁移）
     let src_cluster_ids: Vec<i64> = {
@@ -613,17 +615,27 @@ pub fn merge_person_impl(
     let mut source_mapped: Vec<TemplateEntry> = Vec::new();
     let mut other_templates: Vec<TemplateEntry> = Vec::new();
     let mut merged_templates = 0usize;
-    for t in file.templates.into_iter() {
-        if t.name == target_display_name {
-            existing_target.push(t);
-        } else if source_name.as_deref().map(|sn| t.name == sn).unwrap_or(false) {
-            let mut item = t;
+    for mut item in file.templates.into_iter() {
+        let is_target_existing = item.person_id == Some(target_person_id)
+            || (item.person_id.is_none() && item.name == target_display_name);
+        if is_target_existing {
+            item.person_id = Some(target_person_id);
+            item.kind = target_tpl_kind.clone();
+            existing_target.push(item);
+            continue;
+        }
+        let is_source = item.person_id == Some(source_person_id)
+            || (item.person_id.is_none()
+                && source_name.as_deref().map(|sn| !sn.trim().is_empty() && item.name == sn).unwrap_or(false));
+        if is_source {
             item.name = target_display_name.clone();
             item.kind = target_tpl_kind.clone();
+            item.person_id = Some(target_person_id);
+            item.cluster_id = Some(target_cluster_id);
             merged_templates += 1;
             source_mapped.push(item);
         } else {
-            other_templates.push(t);
+            other_templates.push(item);
         }
     }
     let mut candidates = existing_target;
@@ -634,7 +646,7 @@ pub fn merge_person_impl(
 
     if let Err(e) = update_rules_checked(state, |raw_rules| {
         let after_name = match source_name.as_deref() {
-            Some(sn) => migrate_rules_for_merge(raw_rules, sn, &target_display_name),
+            Some(sn) => migrate_rules_for_merge(raw_rules, sn, &target_display_name, &target_voice_kind),
             None => raw_rules.to_vec(),
         };
         let new_rules = migrate_source_cluster_rules_to_target(

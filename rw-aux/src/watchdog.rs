@@ -6,7 +6,8 @@
 //!   字符串按“引号/首个空格”拆成 exe + args（rw-aux 只负责原样拆分）；
 //! - 失败不 panic：注册失败由调用方降级（Run 仍 ok，仅 `watchdog_enabled=false`）。
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 pub const WATCHDOG_TASK_NAME: &str = "room-watch-watchdog";
 pub const WATCHDOG_INTERVAL: &str = "PT5M";
@@ -91,7 +92,9 @@ pub fn encode_utf16le_with_bom(s: &str) -> Vec<u8> {
 }
 
 pub fn temp_xml_path() -> PathBuf {
-    std::env::temp_dir().join(format!("room-watch-watchdog-{}.xml", std::process::id()))
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    std::env::temp_dir().join(format!("room-watch-watchdog-{}-{seq}.xml", std::process::id()))
 }
 
 /// 生成任务 XML（`<Interval>PT5M</Interval>` 不写 Duration = 无限重复）。
@@ -101,6 +104,11 @@ pub fn task_xml(task_name: &str, user: &str, command: &str) -> Result<String, St
     let exe_x = xml_escape(&c.exe);
     let args_x = xml_escape(&c.args);
     let name_x = xml_escape(task_name);
+    let work_dir_tag = Path::new(&c.exe)
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(|d| format!("      <WorkingDirectory>{}</WorkingDirectory>\n", xml_escape(&d.to_string_lossy())))
+        .unwrap_or_default();
     Ok(format!(
         "<?xml version=\"1.0\" encoding=\"UTF-16\"?>\n\
 <Task version=\"1.2\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">\n\
@@ -152,6 +160,7 @@ pub fn task_xml(task_name: &str, user: &str, command: &str) -> Result<String, St
     <Exec>\n\
       <Command>{exe_x}</Command>\n\
       <Arguments>{args_x}</Arguments>\n\
+{work_dir_tag}\
     </Exec>\n\
   </Actions>\n\
 </Task>\n"
@@ -178,6 +187,21 @@ pub fn real_runner(argv: &[String]) -> Result<SchtasksOutput, String> {
 
 pub type Runner<'a> = &'a dyn Fn(&[String]) -> Result<SchtasksOutput, String>;
 
+fn command_summary(out: &SchtasksOutput) -> String {
+    let raw = if out.stderr.trim().is_empty() { &out.stdout } else { &out.stderr };
+    let clean = rw_core::redact::redact_text_urls(raw).replace(['\r', '\n'], " ").trim().to_string();
+    clean.chars().take(200).collect()
+}
+
+/// Query 非 0 时，仅当输出明确表示“找不到任务”才视为不存在；权限/系统错误不当作不存在。
+fn query_indicates_missing(out: &SchtasksOutput) -> bool {
+    if out.code == 0 {
+        return false;
+    }
+    let text = format!("{} {}", out.stderr, out.stdout).to_ascii_lowercase();
+    ["cannot find", "does not exist", "not exist", "找不到", "不存在"].iter().any(|k| text.contains(k))
+}
+
 pub fn install_task_with(task: &str, command: &str, user: &str, runner: Runner<'_>) -> Result<(), String> {
     let xml = task_xml(task, user, command)?;
     let path = temp_xml_path();
@@ -197,8 +221,7 @@ pub fn install_task_with(task: &str, command: &str, user: &str, runner: Runner<'
     if out.code == 0 {
         Ok(())
     } else {
-        let detail = if out.stderr.is_empty() { out.stdout } else { out.stderr };
-        Err(format!("schtasks /Create 退出码 {}: {}", out.code, detail))
+        Err(format!("schtasks /Create 退出码 {}: {}", out.code, command_summary(&out)))
     }
 }
 
@@ -207,9 +230,22 @@ pub fn task_exists_with(task: &str, runner: Runner<'_>) -> bool {
     matches!(runner(&argv), Ok(o) if o.code == 0)
 }
 
+/// 删除计划任务：先 /Query 判断是否存在；确认不存在 → 幂等 Ok(false)；
+/// 存在或查询结果无法明确判为不存在 → 尝试 /Delete，非 0 退出返回 Err（调用方映射 watchdog_error）。
 pub fn delete_task_with(task: &str, runner: Runner<'_>) -> Result<bool, String> {
-    let argv: Vec<String> = vec!["/Delete".into(), "/TN".into(), task.into(), "/F".into()];
-    Ok(runner(&argv)?.code == 0)
+    let qargv: Vec<String> = vec!["/Query".into(), "/TN".into(), task.into()];
+    if let Ok(q) = runner(&qargv) {
+        if query_indicates_missing(&q) {
+            return Ok(false);
+        }
+    }
+    let dargv: Vec<String> = vec!["/Delete".into(), "/TN".into(), task.into(), "/F".into()];
+    let out = runner(&dargv)?;
+    if out.code == 0 {
+        Ok(true)
+    } else {
+        Err(format!("schtasks /Delete 退出码 {}: {}", out.code, command_summary(&out)))
+    }
 }
 
 pub fn install_task(command: &str) -> Result<(), String> {
@@ -364,18 +400,53 @@ mod tests {
 
     #[test]
     fn query_and_delete_map_exit_codes() {
+        // 1. 任务本就不存在 → 幂等 Ok(false)，不再调 Delete
         let calls = RefCell::new(Vec::new());
-        let ok = fake_runner(0, "", &calls);
-        assert!(task_exists_with("rw-test-task", &ok));
-        assert!(delete_task_with("rw-test-task", &ok).unwrap());
-        let missing = fake_runner(1, "ERROR: cannot find", &calls);
-        assert!(!task_exists_with("rw-test-task", &missing));
-        assert!(!delete_task_with("rw-test-task", &missing).unwrap(), "任务不存在 → Ok(false)");
-        let c = calls.borrow();
-        assert_eq!(c[0], vec!["/Query", "/TN", "rw-test-task"]);
-        assert_eq!(c[1], vec!["/Delete", "/TN", "rw-test-task", "/F"]);
-        assert_eq!(c[2], vec!["/Query", "/TN", "rw-test-task"]);
-        assert_eq!(c[3], vec!["/Delete", "/TN", "rw-test-task", "/F"]);
+        let missing_runner = |argv: &[String]| {
+            calls.borrow_mut().push(argv.to_vec());
+            assert_eq!(argv[0], "/Query", "Query 已确认不存在，不应再 Delete");
+            Ok(SchtasksOutput { code: 1, stdout: String::new(), stderr: "ERROR: The system cannot find the file specified.".into() })
+        };
+        assert!(!delete_task_with("rw-test-task", &missing_runner).unwrap());
+        assert_eq!(calls.borrow().len(), 1);
+
+        // 2. 任务存在 + Delete 成功 → Ok(true)，顺序 Query -> Delete
+        let calls2 = RefCell::new(Vec::new());
+        let ok_runner = |argv: &[String]| {
+            calls2.borrow_mut().push(argv.to_vec());
+            Ok(SchtasksOutput { code: 0, stdout: String::new(), stderr: String::new() })
+        };
+        assert!(delete_task_with("rw-test-task", &ok_runner).unwrap());
+        let c2 = calls2.borrow();
+        assert_eq!(c2.len(), 2);
+        assert_eq!(c2[0][0], "/Query");
+        assert_eq!(c2[1][0], "/Delete");
+
+        // 3. 任务存在 + Delete 非 0 → Err（带退出码与脱敏摘要）
+        let fail_runner = |argv: &[String]| {
+            if argv[0] == "/Query" {
+                Ok(SchtasksOutput { code: 0, stdout: String::new(), stderr: String::new() })
+            } else {
+                Ok(SchtasksOutput { code: 5, stdout: String::new(), stderr: "ERROR: Access is denied. url=http://user:secretpw@127.0.0.1/x?token=abc".into() })
+            }
+        };
+        let e = delete_task_with("rw-test-task", &fail_runner).unwrap_err();
+        assert!(e.contains("5") && e.contains("Access is denied"), "{e}");
+        assert!(!e.contains("secretpw") && !e.contains("token=abc"), "stderr 必须脱敏: {e}");
+    }
+
+    #[test]
+    fn task_xml_contains_escaped_working_directory() {
+        let xml = task_xml(
+            WATCHDOG_TASK_NAME,
+            r"PC\alice",
+            r#""C:\a&b<x>\dir with space\rw-agent-cli.exe" start --if-desired"#,
+        )
+        .unwrap();
+        assert!(
+            xml.contains(r"<WorkingDirectory>C:\a&amp;b&lt;x&gt;\dir with space</WorkingDirectory>"),
+            "WorkingDirectory 应为 exe 所在目录且 XML 转义:\n{xml}"
+        );
     }
 
     /// 手动验证真实 schtasks 接受生成的 XML（`cargo test -p rw-aux -- --ignored`）。

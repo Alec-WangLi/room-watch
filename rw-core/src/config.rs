@@ -119,6 +119,25 @@ pub fn effective_channels(cfg: &NotifyConfig) -> Vec<String> {
         .collect()
 }
 
+/// 指定渠道是否开启事件推送（大小写/首尾空白归一；未知渠道 false）。
+pub fn channel_events_enabled(cfg: &NotifyConfig, channel: &str) -> bool {
+    match channel.trim().to_ascii_lowercase().as_str() {
+        "wecom_bot" => cfg.wecom_bot.events,
+        "wxpusher" => cfg.wxpusher.events,
+        "serverchan" => cfg.serverchan.events,
+        "webhook" => cfg.webhook.events,
+        _ => false,
+    }
+}
+
+/// 实际参与事件扇出的渠道：`effective_channels` 再按各渠道 `events` 过滤。
+pub fn effective_event_channels(cfg: &NotifyConfig) -> Vec<String> {
+    effective_channels(cfg)
+        .into_iter()
+        .filter(|ch| channel_events_enabled(cfg, ch))
+        .collect()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct WeComBotConfig {
@@ -134,7 +153,7 @@ impl Default for WeComBotConfig {
             webhook: String::new(),
             send_video: true,
             events: true,
-            digest: true,
+            digest: false,
             video: WeComVideoConfig::default(),
         }
     }
@@ -165,7 +184,7 @@ pub struct WxPusherConfig {
 }
 impl Default for WxPusherConfig {
     fn default() -> Self {
-        Self { app_token: String::new(), uid: String::new(), events: true, digest: true }
+        Self { app_token: String::new(), uid: String::new(), events: true, digest: false }
     }
 }
 
@@ -178,7 +197,7 @@ pub struct ServerChanConfig {
 }
 impl Default for ServerChanConfig {
     fn default() -> Self {
-        Self { sendkey: String::new(), events: true, digest: true }
+        Self { sendkey: String::new(), events: true, digest: false }
     }
 }
 
@@ -193,7 +212,7 @@ pub struct WebhookConfig {
 }
 impl Default for WebhookConfig {
     fn default() -> Self {
-        Self { url: String::new(), timeout_seconds: 10, max_image_mb: 1.0, events: true, digest: true }
+        Self { url: String::new(), timeout_seconds: 10, max_image_mb: 1.0, events: true, digest: false }
     }
 }
 
@@ -425,6 +444,213 @@ pub fn local_config_path_for(config_path: &Path) -> PathBuf {
         .join(LOCAL_NAME)
 }
 
+
+/// `config set` 校验允许写入的已知顶层段：AppConfig 全部字段 + `ui`（rw-app 把 UI 偏好叶子写入
+/// config.local.yaml，但 AppConfig 强类型不含 ui 段）。未知顶层段在 `config set` 时拒绝，
+/// 主配置里的未知段保持 load 的容忍语义（只查候选 local 文档引入的段）。
+pub const KNOWN_TOP_LEVEL_SECTIONS: &[&str] = &[
+    "vision", "notify", "outbox", "monitor", "storage", "gallery",
+    "camera", "gate", "detector", "snapshot", "record", "behavior", "face", "identity",
+    "voice", "heartbeat", "guardian", "health", "update", "ui",
+];
+
+/// 纯函数：主配置 + 候选 local 合并文档的 schema 校验（复用 AppConfig 反序列化路径，与 load 同口径）。
+/// 校验失败返回 Err（含具体 key 与原因），由调用方保证不落盘（原子回滚）。
+pub fn validate_merged_doc(main_doc: &Value, local_doc: &Value) -> Result<(), String> {
+    if let Some(local_map) = local_doc.as_mapping() {
+        for (k, _) in local_map {
+            if let Some(key) = k.as_str() {
+                if !KNOWN_TOP_LEVEL_SECTIONS.contains(&key) {
+                    return Err(format!("config set: 未知顶层段 `{key}`（拒绝写入）"));
+                }
+            }
+        }
+    }
+    let defaults = serde_yaml::to_value(AppConfig::default()).map_err(|e| format!("default config: {e}"))?;
+    let merged = {
+        let mut d = defaults.clone();
+        merge_in_place(&mut d, main_doc.clone());
+        merge_in_place(&mut d, local_doc.clone());
+        d
+    };
+    let schema_err = |d: &Value| -> Option<String> {
+        serde_yaml::from_value::<AppConfig>(d.clone()).err().map(|e| e.to_string())
+    };
+    if let Some(e) = schema_err(&merged) {
+        // 定位具体 key：先找坏顶层段，再在该段内逐叶子键定位（单叶子探针，主配置本身可通过 load 语义）
+        let mut culprit = String::new();
+        if let Some(m) = merged.as_mapping() {
+            for (k, v) in m {
+                let key = k.as_str().unwrap_or("").to_string();
+                if key.is_empty() {
+                    continue;
+                }
+                let mut probe = defaults.clone();
+                merge_in_place(&mut probe, main_doc.clone());
+                let mut sec = Value::Mapping(serde_yaml::Mapping::new());
+                let segs: Vec<&str> = key.split('.').collect();
+                set_leaf(&mut sec, &segs, v.clone());
+                merge_in_place(&mut probe, sec);
+                if schema_err(&probe).is_some() {
+                    let mut leaves: Vec<(Vec<String>, Value)> = Vec::new();
+                    collect_leaf_paths(v, &[], &mut leaves);
+                    for (path, val) in leaves {
+                        let mut leaf_probe = defaults.clone();
+                        merge_in_place(&mut leaf_probe, main_doc.clone());
+                        let mut sec2 = Value::Mapping(serde_yaml::Mapping::new());
+                        let mut psegs: Vec<&str> = vec![key.as_str()];
+                        psegs.extend(path.iter().map(|s| s.as_str()));
+                        set_leaf(&mut sec2, &psegs, val);
+                        merge_in_place(&mut leaf_probe, sec2);
+                        if schema_err(&leaf_probe).is_some() {
+                            culprit = format!("{key}.{}", path.join("."));
+                            break;
+                        }
+                    }
+                    if culprit.is_empty() {
+                        culprit = key;
+                    }
+                    break;
+                }
+            }
+        }
+        if culprit.is_empty() {
+            return Err(format!("config set 校验失败: {e}"));
+        }
+        return Err(format!("config set 校验失败: key `{culprit}`: {e}"));
+    }
+    Ok(())
+}
+
+/// 递归收集 mapping 的叶子路径（非 mapping 视为叶子；纯函数）。
+fn collect_leaf_paths(v: &Value, prefix: &[String], out: &mut Vec<(Vec<String>, Value)>) {
+    if let Value::Mapping(m) = v {
+        for (k, val) in m {
+            let key = k.as_str().unwrap_or("").to_string();
+            if key.is_empty() {
+                continue;
+            }
+            let mut p = prefix.to_vec();
+            p.push(key);
+            if val.is_mapping() {
+                collect_leaf_paths(val, &p, out);
+            } else {
+                out.push((p, val.clone()));
+            }
+        }
+    }
+}
+
+/// 本地配置跨进程锁文件路径：`config.local.yaml.lock`。
+fn lock_path_for(local: &Path) -> PathBuf {
+    let name = local
+        .file_name()
+        .map(|s| format!("{}.lock", s.to_string_lossy()))
+        .unwrap_or_else(|| format!("{LOCAL_NAME}.lock"));
+    local
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+        .join(name)
+}
+
+/// 跨进程本地配置锁：`config.local.yaml.lock` 持久锁文件上的 OS 字节锁（LockFileEx，独占阻塞），
+/// 模式复用 retention.rs 清理锁先例：锁文件永不删除，句柄关闭/进程退出时自动释放，无陈旧锁竞态。
+/// 打开锁文件或加锁失败时降级为仅进程内锁（T8B 报告注明）。
+#[cfg(windows)]
+struct LocalConfigFileLock {
+    file: Option<std::fs::File>,
+    overlapped: windows_sys::Win32::System::IO::OVERLAPPED,
+    locked: bool,
+}
+
+#[cfg(windows)]
+impl LocalConfigFileLock {
+    fn degraded() -> Self {
+        Self { file: None, overlapped: windows_sys::Win32::System::IO::OVERLAPPED::default(), locked: false }
+    }
+
+    fn acquire(local: &Path) -> Self {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::{LockFileEx, LOCKFILE_EXCLUSIVE_LOCK};
+        let path = lock_path_for(local);
+        let mut file = match std::fs::OpenOptions::new().read(true).write(true).create(true).open(&path) {
+            Ok(f) => f,
+            Err(_) => return Self::degraded(),
+        };
+        let mut overlapped = windows_sys::Win32::System::IO::OVERLAPPED::default();
+        let ok = unsafe {
+            LockFileEx(
+                file.as_raw_handle() as windows_sys::Win32::Foundation::HANDLE,
+                LOCKFILE_EXCLUSIVE_LOCK,
+                0, 1, 0, &mut overlapped,
+            )
+        };
+        if ok == 0 {
+            return Self::degraded();
+        }
+        Self { file: Some(file), overlapped, locked: true }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for LocalConfigFileLock {
+    fn drop(&mut self) {
+        use std::os::windows::io::AsRawHandle;
+        if self.locked {
+            let file = self.file.as_ref().expect("locked implies file");
+            unsafe {
+                windows_sys::Win32::Storage::FileSystem::UnlockFileEx(
+                    file.as_raw_handle() as windows_sys::Win32::Foundation::HANDLE,
+                    0, 1, 0, &mut self.overlapped,
+                );
+            }
+            self.locked = false;
+        }
+    }
+}
+
+#[cfg(not(windows))]
+struct LocalConfigFileLock {
+    _guard: Option<std::sync::MutexGuard<'static, ()>>,
+}
+
+#[cfg(not(windows))]
+impl LocalConfigFileLock {
+    fn degraded() -> Self {
+        Self { _guard: None }
+    }
+    fn acquire(_local: &Path) -> Self {
+        static NONWIN_LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+        let m = NONWIN_LOCK.get_or_init(|| std::sync::Mutex::new(()));
+        match m.lock() {
+            Ok(g) => Self { _guard: Some(g) },
+            Err(_) => Self::degraded(),
+        }
+    }
+}
+
+/// 合并后的生效配置原始文档（defaults + 主配置 + config.local.yaml，相对路径按数据根归一）。
+/// `config show` 用：保留 `ui` 等 AppConfig 强类型反序列化会丢弃的段，凭据打码由调用方按
+/// redact.rs 既有规则（redact_yaml_value）执行。
+pub fn merged_effective_doc(config_path: &Path, root_override: Option<&Path>) -> Result<Value, String> {
+    let mut doc = serde_yaml::to_value(AppConfig::default()).map_err(|e| format!("default config: {e}"))?;
+    merge_in_place(&mut doc, read_yaml_doc(config_path)?);
+    if let Some(local) = local_path_for(config_path) {
+        merge_in_place(&mut doc, read_yaml_doc(&local)?);
+    }
+    let derived_root;
+    let root = match root_override {
+        Some(r) => r,
+        None => {
+            derived_root = crate::paths::DataPaths::from_config_path(config_path).root;
+            &derived_root
+        }
+    };
+    normalize_paths_yaml(&mut doc, root);
+    Ok(doc)
+}
+
 /// 进程内串行读-改-写 `config.local.yaml`：闭包 Err 不落盘；闭包 Ok 后唯一临时文件 + 原子 rename 替换。
 pub fn update_local_config<T>(
     config_path: &Path,
@@ -433,6 +659,8 @@ pub fn update_local_config<T>(
     use std::io::Write;
     let _guard = local_write_lock().lock().unwrap_or_else(|e| e.into_inner());
     let local = local_config_path_for(config_path);
+    // 跨进程锁：同机多进程并发写 config.local.yaml 时串行化（打开/加锁失败降级为仅进程内锁）
+    let _file_lock = LocalConfigFileLock::acquire(&local);
     let mut tree = if local.is_file() {
         read_yaml_doc(&local)?
     } else {
@@ -477,12 +705,18 @@ fn set_local_value_leaf(doc: &mut Value, dotted_key: &str, raw_value: &str) -> R
 }
 
 /// `config set k=v`：只写 `config.local.yaml`（最小增量），不动主配置。
+/// 写入前校验（T8B）：主配置 + 候选 local 合并文档反序列化为 AppConfig（与 load 同口径），
+/// 并拒绝候选 local 引入的未知顶层段；校验失败闭包返回 Err → 不落盘（原子回滚）。
+/// 主配置读不到/解析失败按现有 load 行为直接报错（不落盘）。
 pub fn set_local_value(config_path: &Path, dotted_key: &str, raw_value: &str) -> Result<PathBuf, String> {
+    let main_doc = read_yaml_doc(config_path)?;
     let local = local_config_path_for(config_path);
-    update_local_config(config_path, |tree| set_local_value_leaf(tree, dotted_key, raw_value))?;
+    update_local_config(config_path, |tree| {
+        set_local_value_leaf(tree, dotted_key, raw_value)?;
+        validate_merged_doc(&main_doc, tree)
+    })?;
     Ok(local)
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -611,7 +845,7 @@ mod tests {
             let m = main.clone();
             handles.push(std::thread::spawn(move || {
                 for i in 0..20 {
-                    let key = format!("stress.t{t}.k{i}");
+                    let key = format!("voice.stress.t{t}.k{i}");
                     set_local_value(&m, &key, &format!("{t}_{i}")).unwrap();
                 }
             }));
@@ -623,9 +857,9 @@ mod tests {
             for i in 0..20 {
                 let key = format!("k{i}");
                 assert_eq!(
-                    doc["stress"][format!("t{t}")][&key].as_str(),
+                    doc["voice"]["stress"][format!("t{t}")][&key].as_str(),
                     Some(format!("{t}_{i}").as_str()),
-                    "lost stress.t{t}.k{i}"
+                    "lost voice.stress.t{t}.k{i}"
                 );
             }
         }
@@ -675,4 +909,131 @@ mod tests {
         assert!(tmp_left.is_empty());
         std::fs::remove_dir_all(&dir).ok();
     }
+
+    #[test]
+    fn channel_events_enabled_and_effective_event_channels_filter() {
+        let mut cfg = NotifyConfig::default();
+        cfg.channels = Some(vec!["WeCom_Bot".into(), " wxpusher ".into(), "webhook".into(), "serverchan".into()]);
+        cfg.wecom_bot.events = false;
+        cfg.wxpusher.events = true;
+        cfg.webhook.events = false;
+        cfg.serverchan.events = true;
+        assert!(!channel_events_enabled(&cfg, " wecom_bot "));
+        assert!(!channel_events_enabled(&cfg, "WECOM_BOT"));
+        assert!(channel_events_enabled(&cfg, "wxpusher"));
+        assert!(!channel_events_enabled(&cfg, "Webhook"));
+        assert!(channel_events_enabled(&cfg, " serverchan"));
+        assert!(!channel_events_enabled(&cfg, "none"));
+        assert!(!channel_events_enabled(&cfg, "unknown"));
+        assert_eq!(effective_event_channels(&cfg), vec!["wxpusher".to_string(), "serverchan".to_string()]);
+
+        cfg.channels = None;
+        cfg.channel = " wecom_bot ".into();
+        assert!(effective_event_channels(&cfg).is_empty(), "回退 channel 的 events=false 时不得投递");
+    }
+
+    #[test]
+    fn digest_defaults_false_in_defaults_and_yaml_without_digest() {
+        let n = NotifyConfig::default();
+        assert!(!n.wecom_bot.digest && !n.wxpusher.digest && !n.serverchan.digest && !n.webhook.digest);
+        let w: WeComBotConfig = serde_yaml::from_str("webhook: 'https://x?key=k'\n").unwrap();
+        let x: WxPusherConfig = serde_yaml::from_str("app_token: a\n").unwrap();
+        let s: ServerChanConfig = serde_yaml::from_str("sendkey: s\n").unwrap();
+        let h: WebhookConfig = serde_yaml::from_str("url: 'https://x'\n").unwrap();
+        assert!(!w.digest && !x.digest && !s.digest && !h.digest, "serde 缺省 digest 应为 false");
+        let legacy: WeComBotConfig = serde_yaml::from_str("digest: true\n").unwrap();
+        assert!(legacy.digest, "旧配置显式 digest 键仍兼容解析");
+        let dir = temp_dir("digest_default");
+        let main = dir.join("config.yaml");
+        std::fs::write(&main, "notify:\n  wecom_bot:\n    events: true\n").unwrap();
+        let loaded = load_config(&main).unwrap();
+        assert!(!loaded.notify.wecom_bot.digest && !loaded.notify.wxpusher.digest && !loaded.notify.serverchan.digest && !loaded.notify.webhook.digest);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+    #[test]
+    fn t8b_validate_merged_doc_accepts_valid_and_rejects_bad() {
+        let main: Value = serde_yaml::from_str("gallery:\n  port: 8765\n").unwrap();
+        let ok_local: Value = serde_yaml::from_str("monitor:\n  heartbeat_interval_seconds: 60\n").unwrap();
+        assert!(validate_merged_doc(&main, &ok_local).is_ok(), "合法值必须通过");
+        let bad_local: Value = serde_yaml::from_str("monitor:\n  heartbeat_interval_seconds: abc\n").unwrap();
+        let err = validate_merged_doc(&main, &bad_local).unwrap_err();
+        assert!(err.contains("heartbeat_interval_seconds"), "错误信息须含 key: {err}");
+        let unknown: Value = serde_yaml::from_str("not_a_section:\n  x: 1\n").unwrap();
+        let err2 = validate_merged_doc(&main, &unknown).unwrap_err();
+        assert!(err2.contains("not_a_section"), "未知顶层段须拒绝: {err2}");
+        // 主配置里的未知段保持 load 容忍语义（不被 set 校验连带拒绝）
+        let main_weird: Value = serde_yaml::from_str("weird_section:\n  anything: 1\ngallery:\n  port: 1\n").unwrap();
+        assert!(validate_merged_doc(&main_weird, &ok_local).is_ok());
+    }
+
+    #[test]
+    fn t8b_known_top_level_sections_cover_appconfig_fields() {
+        let def = serde_yaml::to_value(AppConfig::default()).unwrap();
+        for (k, _) in def.as_mapping().unwrap() {
+            let key = k.as_str().unwrap();
+            assert!(KNOWN_TOP_LEVEL_SECTIONS.contains(&key), "AppConfig 段 `{key}` 未列入 KNOWN_TOP_LEVEL_SECTIONS");
+        }
+        assert!(KNOWN_TOP_LEVEL_SECTIONS.contains(&"ui"), "ui 段必须允许写入（rw-app UI 偏好落在 config.local.yaml）");
+    }
+
+    #[test]
+    fn t8b_set_local_value_rejects_bad_type_atomically() {
+        let dir = temp_dir("t8b-set-bad");
+        let main = dir.join("config.yaml");
+        std::fs::write(&main, "monitor:\n  heartbeat_interval_seconds: 300\n").unwrap();
+        std::fs::write(dir.join(LOCAL_NAME), "gallery:\n  port: 8765\n").unwrap();
+        let before = std::fs::read(dir.join(LOCAL_NAME)).unwrap();
+        let err = set_local_value(&main, "monitor.heartbeat_interval_seconds", "abc").unwrap_err();
+        assert!(err.contains("heartbeat_interval_seconds"), "{err}");
+        assert_eq!(std::fs::read(dir.join(LOCAL_NAME)).unwrap(), before, "校验失败不落盘");
+        // 合法值仍可写入并生效
+        set_local_value(&main, "monitor.heartbeat_interval_seconds", "60").unwrap();
+        let cfg = load_config(&main).unwrap();
+        assert_eq!(cfg.monitor.heartbeat_interval_seconds, 60);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn t8b_cross_process_file_lock_serializes_writers() {
+        let dir = temp_dir("t8b-filelock");
+        let main = dir.join("config.yaml");
+        std::fs::write(&main, "gallery:\n  port: 9000\n").unwrap();
+        let mut handles = Vec::new();
+        for t in 0..2 {
+            let m = main.clone();
+            handles.push(std::thread::spawn(move || {
+                for i in 0..50 {
+                    set_local_value(&m, &format!("voice.stress.t{t}.k{i}"), &format!("{t}_{i}")).unwrap();
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        let doc: Value = serde_yaml::from_str(&std::fs::read_to_string(dir.join(LOCAL_NAME)).unwrap()).unwrap();
+        for t in 0..2 {
+            for i in 0..50 {
+                assert_eq!(
+                    doc["voice"]["stress"][format!("t{t}")][format!("k{i}")].as_str(),
+                    Some(format!("{t}_{i}").as_str()),
+                    "并发丢失 voice.stress.t{t}.k{i}"
+                );
+            }
+        }
+        assert!(dir.join("config.local.yaml.lock").is_file(), "应存在跨进程锁文件 config.local.yaml.lock");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn t8b_merged_effective_doc_keeps_ui_section() {
+        let dir = temp_dir("t8b-show-doc");
+        let main = dir.join("config.yaml");
+        std::fs::write(&main, "gallery:\n  port: 8765\n").unwrap();
+        std::fs::write(dir.join(LOCAL_NAME), "ui:\n  theme: dark\n").unwrap();
+        let doc = merged_effective_doc(&main, None).unwrap();
+        assert_eq!(doc["ui"]["theme"].as_str(), Some("dark"), "合并文档必须保留 ui 段（AppConfig 强类型反序列化会丢弃）");
+        assert_eq!(doc["gallery"]["port"].as_i64(), Some(8765));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
 }

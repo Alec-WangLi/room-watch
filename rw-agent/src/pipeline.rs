@@ -5,16 +5,16 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use rw_core::config::{effective_channels, AppConfig, NotifyConfig};
+use rw_core::config::{effective_channels, effective_event_channels, AppConfig, NotifyConfig};
 use rw_core::outbox::{enqueue_conn, Outbox};
-use rw_core::paths::{resolve_from, DataPaths};
+use rw_core::paths::{resolve_captures_dir, resolve_from, resolve_outbox_db, DataPaths};
 use rw_core::policy::{compose_enter, resolve_kind, EnterSignal, PolicyOutput};
 use rw_core::store::{insert_event_conn, EventStore};
 use rw_media::record::Recorder;
-use rw_media::snapshot::{snapshot_path, video_path_for, write_jpeg, LocalStamp};
+use rw_media::snapshot::{snapshot_path_millis, video_path_for, write_jpeg, LocalStamp};
 use rw_media::{Detection, Frame};
 use rw_vision::{
-    decide, ClusterConfig, ClusterUpdate, Embedding, MultiFrameAggregator, ObserveMeta,
+    decide, ClusterConfig, ClusterUpdate, Decision, Embedding, MultiFrameAggregator, ObserveMeta,
     PersonKind, StrangerIndex, TemplateStore, VisionConfig, EMBED_DIM,
 };
 use ort::environment::Environment;
@@ -222,7 +222,8 @@ pub struct PipelineOutcome {
 
 fn format_stamp_from_stem(stem: &str) -> String {
     let b = stem.as_bytes();
-    if b.len() == 6 && b.iter().all(|c| c.is_ascii_digit()) {
+    // 兼容 HHMMSS 与 HHMMSS_mmm_NNNN（后段忽略，仅显示 HH:MM:SS）
+    if b.len() >= 6 && b[..6].iter().all(|c| c.is_ascii_digit()) && (b.len() == 6 || b[6] == b'_') {
         format!("{}:{}:{}", &stem[0..2], &stem[2..4], &stem[4..6])
     } else if stem.is_empty() {
         "录像".to_string()
@@ -277,20 +278,13 @@ impl Pipeline {
     /// 生产入口：从数据根 + AppConfig 打开 outbox / vision.db / 模板库。
     pub fn open(root: &Path, cfg: &AppConfig, dry_run: bool, recognizer: Box<dyn FrameRecognizer>) -> Result<Self, String> {
         let paths = DataPaths::new(root);
-        let db_path = if cfg.outbox.database.trim().is_empty() {
-            paths.outbox_db()
-        } else {
-            PathBuf::from(cfg.outbox.database.trim())
-        };
+        let db_path = resolve_outbox_db(root, cfg);
         let outbox = Outbox::open(&db_path, &cfg.outbox)?;
         let store_path = template_store_path(root, cfg);
         let store = load_template_store(&store_path)?;
         let templates_fp = template_fingerprint(&store_path);
         let stranger = StrangerIndex::open(&paths.vision_db(), cluster_config(&cfg.vision))?;
-        let captures_root = match val_str(cfg.snapshot.as_ref(), "dir") {
-            Some(d) if !d.trim().is_empty() => resolve_from(root, d.trim()),
-            _ => paths.captures_dir(),
-        };
+        let captures_root = resolve_captures_dir(root, cfg);
         let snapshot_quality = val_f64(cfg.snapshot.as_ref(), "jpeg_quality", 90.0).clamp(1.0, 100.0) as u8;
         let record_enabled = val_bool(cfg.record.as_ref(), "enabled", true);
         let unknown_policy = val_str(cfg.identity.as_ref(), "unknown_policy").unwrap_or("alert").trim().to_ascii_lowercase();
@@ -346,6 +340,11 @@ impl Pipeline {
         &self.outbox
     }
 
+    /// 更新当前生效的通知配置（供 watcher 热重载后同步入队扇出）。
+    pub fn set_notify(&mut self, cfg: NotifyConfig) {
+        self.notify = cfg;
+    }
+
     /// 录像收尾成功后补发独立视频通知（仅支持视频且开启 send_video 的企业微信渠道）。
     /// 首条事件通知只带文字+抓拍图，避免上传/播放未写完 moov 的 mp4。
     pub fn enqueue_video_notice(&self, video_path: &Path, ts_ms: i64) -> Result<Option<i64>, String> {
@@ -356,7 +355,7 @@ impl Pipeline {
             return Ok(None);
         }
         let channels = effective_channels(&self.notify);
-        if !channels.iter().any(|c| c == "wecom_bot") || !self.notify.wecom_bot.send_video {
+        if !channels.iter().any(|c| c == "wecom_bot") || !self.notify.wecom_bot.send_video || !self.notify.wecom_bot.events {
             return Ok(None);
         }
         let bytes = fs::metadata(video_path).map(|m| m.len()).unwrap_or(0);
@@ -364,7 +363,7 @@ impl Pipeline {
         let stem = video_path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
         let stamp = format_stamp_from_stem(stem);
         let payload = json!({
-            "text": format!("{stamp} 房间录像（{mb:.1} MB，已压缩）"),
+            "text": format!("{stamp} 房间录像（{mb:.1} MB）"),
             "severity": "event",
             "ts_ms": ts_ms,
             "kind": "video",
@@ -445,20 +444,24 @@ impl Pipeline {
             });
         };
         let (best, emb_owned) = self.best_over(&obs);
-        let sim = best.as_ref().map(|b| b.2).unwrap_or(-1.0);
         let ts_u = ts_ms.max(0) as u64;
-        self.aggregator.observe(ts_u, sim);
-        let agg = self.aggregator.resolve(ts_u).unwrap_or(sim);
         let hi = self.vision_cfg.thresholds.high;
         let lo = self.vision_cfg.thresholds.low;
-        if let Some((name, tkind, _)) = &best {
+        if let Some((name, tkind, sim)) = &best {
+            // 多帧聚合只按当前命中的模板 key 分桶记录与读取；best=None 时不灌入任何模板 key
+            let key = (tkind.as_str().to_string(), name.clone());
+            self.aggregator.observe_for(key.clone(), ts_u, *sim);
+            let agg = self.aggregator.resolve_for(&key, ts_u).unwrap_or(*sim);
             if agg >= lo {
                 let decision = decide(agg, hi, lo);
                 let kind = resolve_kind(decision, Some(*tkind));
-                if kind != PersonKind::Stranger {
+                // 只有高置信 Decision::Match 才直接采用模板身份；Uncertain 落入陌生人聚类
+                if decision == Decision::Match && kind != PersonKind::Stranger {
                     let out_name = match kind {
-                        PersonKind::Known | PersonKind::Blocked | PersonKind::Ignored => Some(name.clone()),
-                        _ => None,
+                        PersonKind::Family | PersonKind::Guest | PersonKind::Known | PersonKind::Blocked | PersonKind::Ignored => {
+                            Some(name.clone())
+                        }
+                        PersonKind::Owner | PersonKind::Stranger => None,
                     };
                     return Ok((kind, out_name, None, emb_owned));
                 }
@@ -477,6 +480,24 @@ impl Pipeline {
             .and_then(|k| PersonKind::from_str(&k))
             .unwrap_or(PersonKind::Stranger);
         Ok((kind, None, Some(update), Some(emb)))
+    }
+
+    /// 语音规则匹配用的姓名：优先 outcome.name，其次 owner 模板名，再其次聚类所属 DB person.name。
+    pub fn voice_identity_name(&self, o: &PipelineOutcome) -> Option<String> {
+        if let Some(n) = o.name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            return Some(n.to_string());
+        }
+        if o.kind == "owner_enter" {
+            if let Some(n) = self.store.first_name_for_kind(PersonKind::Owner) {
+                return Some(n);
+            }
+        }
+        if let Some(cid) = o.cluster_id {
+            if let Some(n) = self.stranger.person_name_by_cluster(cid) {
+                return Some(n);
+            }
+        }
+        None
     }
 
     fn prompt_already_recorded(&self, cluster_id: Option<i64>) -> Result<bool, String> {
@@ -517,7 +538,7 @@ impl Pipeline {
         .to_string();
         let mut ev = out.event.clone();
         let now = self.now_ms(ts_ms);
-        let channels = effective_channels(&self.notify);
+        let channels = effective_event_channels(&self.notify);
         let mut enqueued: Vec<i64> = Vec::new();
         let event_id: i64;
 
@@ -572,15 +593,15 @@ impl Pipeline {
     /// 触发处理主入口。
     ///
     /// 顺序固定为：抓拍 jpg → 提特征/身份判定 → 录像决策 → 策略（compose_enter）→ 落库/入队。
-    /// 录像只在「会通知的非本人身份」（Known / Stranger / Blocked）且 `record.enabled` 时启动；
-    /// 本人（Owner）只发照片+文字，Ignored 静默不推送，两者都不录像。
+    /// 录像矩阵（`record.enabled` 为真时）：Guest / Known / Stranger / Blocked 录像；
+    /// Owner（推照片文字不录像）/ Family（本地留存不推送不录像）/ Ignored（静默不录像）不录像。
     pub fn handle_trigger(
         &mut self,
         input: TriggerInput,
         recorder: Option<&mut dyn TriggerRecorder>,
     ) -> Result<PipelineOutcome, String> {
         let stamp = self.stamp_override.clone().unwrap_or_else(|| input.stamp.clone());
-        let jpg = snapshot_path(&self.captures_root, &stamp);
+        let jpg = snapshot_path_millis(&self.captures_root, &stamp, input.ts_ms);
         write_jpeg(&jpg, &input.frame, self.snapshot_quality)?;
         let jpg_str = jpg.to_string_lossy().to_string();
 
@@ -659,13 +680,13 @@ fn rusqlite_params(cluster_id: Option<i64>) -> [Option<i64>; 1] {
     [cluster_id]
 }
 
-/// 录像触发集合：`record.enabled` 且身份会通知（Known/Stranger/Blocked）才录像。
-/// Owner（只发照片+文字）与 Ignored（静默）都不录像。
+/// 录像矩阵：`record.enabled` 且身份属于 Guest/Known/Stranger/Blocked 才录像。
+/// Owner（推照片文字）/ Family（本地留存不推送）/ Ignored（静默）都不录像。
 fn should_start_recording(record_enabled: bool, kind: PersonKind) -> bool {
     record_enabled
         && matches!(
             kind,
-            PersonKind::Known | PersonKind::Stranger | PersonKind::Blocked
+            PersonKind::Known | PersonKind::Guest | PersonKind::Stranger | PersonKind::Blocked
         )
 }
 
@@ -814,6 +835,64 @@ mod tests {
     }
 
     #[test]
+    fn pipeline_open_uses_configured_outbox_db_and_snapshot_dir() {
+        let root = temp_root("pipe_open_cfg_paths");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(
+            root.join("config.yaml"),
+            r#"snapshot:
+  dir: custom_shots
+outbox:
+  database: var/db/custom.db
+"#,
+        )
+        .unwrap();
+        let mut cfg = rw_core::load_config_with_root(&root.join("config.yaml"), Some(&root)).unwrap();
+        // 显式模拟未归一的相对路径 cfg（防止退回到相对 CWD 的 PathBuf::from 隐患）
+        cfg.outbox.database = "var/db/custom.db".into();
+        let mut p = Pipeline::open(&root, &cfg, false, Box::new(FakeRecognizer::new(vec![]))).unwrap();
+        assert_eq!(p.captures_root, root.join("custom_shots"));
+        let out = p.handle_trigger(input(1_700_000_000_123), None).unwrap();
+        assert!(out.jpg_path.starts_with(root.join("custom_shots")), "抓拍必须写入 custom_shots: {:?}", out.jpg_path);
+        assert!(out.jpg_path.exists());
+        assert!(root.join("var/db/custom.db").is_file(), "事件库必须是 root 下 custom.db");
+        assert!(!root.join("var/db/outbox.db").exists(), "不得写默认 outbox.db");
+        let rows: i64 = p.outbox().db().with_conn(|c| {
+            Ok(c.query_row("SELECT COUNT(*) FROM events", [], |r| r.get(0)).unwrap())
+        }).unwrap();
+        assert_eq!(rows, 1);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn format_stamp_from_stem_accepts_millis_suffix() {
+        assert_eq!(format_stamp_from_stem("120530"), "12:05:30");
+        assert_eq!(format_stamp_from_stem("120530_123"), "12:05:30");
+        assert_eq!(format_stamp_from_stem("120530_123_0001"), "12:05:30");
+        assert_eq!(format_stamp_from_stem(""), "录像");
+        assert_eq!(format_stamp_from_stem("12a530"), "12a530");
+        assert_eq!(format_stamp_from_stem("12a530_123"), "12a530_123");
+        assert_eq!(format_stamp_from_stem("120530x123"), "120530x123");
+        assert_eq!(format_stamp_from_stem("12345"), "12345");
+    }
+
+    #[test]
+    fn handle_trigger_millis_names_never_collide() {
+        let root = temp_root("millis_unique_names");
+        let p_parts = parts(&root, false, "alert", FakeRecognizer::new(vec![]));
+        let mut p = Pipeline::with_parts(p_parts);
+        let out1 = p.handle_trigger(input(1_700_000_000_123), None).unwrap();
+        let out2 = p.handle_trigger(input(1_700_000_000_123), None).unwrap();
+        assert_ne!(out1.jpg_path, out2.jpg_path, "同一秒/同一毫秒两次触发必须生成不同抓拍路径，不互相覆盖");
+        let s1 = out1.jpg_path.file_stem().unwrap().to_str().unwrap().to_string();
+        let s2 = out2.jpg_path.file_stem().unwrap().to_str().unwrap().to_string();
+        assert!(s1.starts_with("080000_"), "stem 应以 HHMMSS_ 开头: {s1}");
+        assert!(s2.starts_with("080000_"), "stem 应以 HHMMSS_ 开头: {s2}");
+        assert!(out1.jpg_path.exists() && out2.jpg_path.exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn owner_does_not_produce_video_path() {
         let root = temp_root("owner_novideo");
         let (store, e_owner, _) = owner_and_known_store();
@@ -890,6 +969,7 @@ mod tests {
         assert!(payload["snapshot_path"].is_null());
         let text = payload["text"].as_str().unwrap_or("");
         assert!(text.contains("房间录像") && text.contains("08:00:00"), "text={text}");
+        assert!(!text.contains("已压缩"), "未发生转码压缩不得宣称已压缩: {text}");
         assert_eq!(p.enqueue_video_notice(&mp4, 3_000_000).unwrap(), None, "同路径 dedup");
 
         // send_video=false：不入队
@@ -1105,7 +1185,9 @@ mod tests {
         assert!(should_start_recording(true, PersonKind::Known));
         assert!(should_start_recording(true, PersonKind::Stranger));
         assert!(should_start_recording(true, PersonKind::Blocked));
-        for k in [PersonKind::Owner, PersonKind::Known, PersonKind::Stranger, PersonKind::Blocked, PersonKind::Ignored] {
+        assert!(!should_start_recording(true, PersonKind::Family), "Family 本地留存不录像");
+        assert!(should_start_recording(true, PersonKind::Guest), "Guest 录像");
+        for k in [PersonKind::Owner, PersonKind::Family, PersonKind::Guest, PersonKind::Known, PersonKind::Stranger, PersonKind::Blocked, PersonKind::Ignored] {
             assert!(!should_start_recording(false, k), "record.enabled=false 任何身份都不录: {k:?}");
         }
     }
@@ -1186,6 +1268,51 @@ mod tests {
         // 3 次出现各入队 1 条（prompt 主事件 dedup_key=stranger_mark_prompt:<cluster>）；
         // 重复 persist 的主事件 dedup_key 已存在不入队，prompt 事件也不重复落库
         assert_eq!(count_pending(&p), 3, "重复 persist 不应再入队");
+    }
+
+    #[test]
+    fn persist_output_filters_events_false_and_video_notice_respects_wecom_events() {
+        let root = temp_root("events_filter");
+        let mut pt = parts(&root, false, "alert", FakeRecognizer::new(vec![]));
+        pt.notify.channels = Some(vec!["wecom_bot".into(), "webhook".into()]);
+        pt.notify.wecom_bot.events = false;
+        pt.notify.webhook.events = true;
+        let mut p = Pipeline::with_parts(pt);
+
+        let sig1 = EnterSignal {
+            ts_ms: 1_000_000, kind: PersonKind::Stranger, name: None, cluster: None,
+            hits: 1, person_id: None, snapshot_path: None, video_path: None,
+        };
+        let pol1 = compose_enter(&sig1);
+        let (eid1, _, enq1) = p.persist_output(&pol1, 1_000_000, None, None).unwrap();
+        assert_eq!(enq1.len(), 1, "只向 events=true 的 webhook 入队: {enq1:?}");
+        assert_eq!(p.outbox().get(enq1[0]).unwrap().unwrap().channel, "webhook");
+        assert_eq!(p.outbox().len_pending().unwrap(), 1);
+        assert!(rw_core::EventStore::new(p.outbox().db().clone()).get(eid1).unwrap().is_some(), "事件照常落库");
+
+        // 两个渠道 events 全 false：事件仍落库但 outbox 不增
+        let mut nc = p.notify.clone();
+        nc.webhook.events = false;
+        p.set_notify(nc);
+        let sig2 = EnterSignal { ts_ms: 2_000_000, kind: PersonKind::Stranger, name: None, cluster: None, hits: 1, person_id: None, snapshot_path: None, video_path: None };
+        let pol2 = compose_enter(&sig2);
+        let (eid2, _, enq2) = p.persist_output(&pol2, 2_000_000, None, None).unwrap();
+        assert!(enq2.is_empty(), "events 全 false 时 enqueued 为空: {enq2:?}");
+        assert_eq!(p.outbox().len_pending().unwrap(), 1, "pending 数不增");
+        assert!(rw_core::EventStore::new(p.outbox().db().clone()).get(eid2).unwrap().is_some(), "本地事件仍落库");
+
+        // wecom events=false 时视频通知不入队；开启时入队且文案不含“已压缩”
+        let dir = root.join("v");
+        fs::create_dir_all(&dir).unwrap();
+        let mp4 = dir.join("090000.mp4");
+        fs::write(&mp4, b"video-bytes").unwrap();
+        assert_eq!(p.enqueue_video_notice(&mp4, 3_000_000).unwrap(), None, "wecom events=false 不推视频");
+        let mut nc2 = p.notify.clone();
+        nc2.wecom_bot.events = true;
+        p.set_notify(nc2);
+        let vid = p.enqueue_video_notice(&mp4, 3_000_000).unwrap().expect("events=true 恢复入队");
+        let vt = p.outbox().get(vid).unwrap().unwrap().payload()["text"].as_str().unwrap_or("").to_string();
+        assert!(!vt.contains("已压缩"), "视频文案不得含已压缩: {vt}");
     }
 
     fn write_templates(path: &Path, items: &[(&str, &str, &str, Embedding)]) {
@@ -1347,5 +1474,185 @@ mod tests {
         let payload = items[0].payload();
         assert_eq!(payload["text"].as_str(), Some("本人进入房间"));
         assert!(payload["snapshot_path"].as_str().unwrap().ends_with(".jpg"));
+    }
+
+    /// 与 owner 模板 basis(0) 余弦为 `sim`、与 known 模板 basis(1) 正交的单位向量。
+    fn emb_with_cosine_to_basis0(sim: f32) -> Embedding {
+        let mut v = [0f32; EMBED_DIM];
+        v[0] = sim;
+        v[7] = (1.0 - sim * sim).sqrt();
+        Embedding(v).l2_normalized()
+    }
+
+    #[test]
+    fn uncertain_owner_match_enters_stranger_cluster_and_records() {
+        let root = temp_root("uncertain_owner_stranger");
+        let (store, e_owner, _) = owner_and_known_store();
+        let mut p_parts = parts(
+            &root,
+            false,
+            "alert",
+            FakeRecognizer::new(vec![
+                face(emb_with_cosine_to_basis0(0.36)),
+                face(emb_with_cosine_to_basis0(0.36)),
+            ]),
+        );
+        let lo = p_parts.vision_cfg.thresholds.low;
+        let hi = p_parts.vision_cfg.thresholds.high;
+        assert!((lo..hi).contains(&0.36), "测试向量余弦必须落在 [{lo}, {hi})");
+        let cos = emb_with_cosine_to_basis0(0.36).cosine(&e_owner);
+        assert!((lo..hi).contains(&cos), "实际余弦 {cos} 不在 [{lo}, {hi})");
+        p_parts.template_store = store;
+        let mut p = Pipeline::with_parts(p_parts);
+
+        let mut rec = FakeRecorder::new();
+        let out1 = p.handle_trigger(input(1_000_000), Some(&mut rec)).unwrap();
+        assert_ne!(out1.label, "owner", "低置信匹配不得判成本人: {}", out1.text);
+        assert_eq!(out1.kind, "stranger_enter", "Uncertain 必须落为陌生人事件: {}", out1.text);
+        assert!(out1.cluster_id.is_some(), "Uncertain 必须进入陌生人聚类");
+        assert_eq!(out1.hits, 1, "首次陌生人聚类 hits 应为 1");
+        assert!(out1.video_started, "陌生人 Uncertain 不应因 Owner 跳过录像");
+        assert_eq!(rec.starts.len(), 1, "FakeRecorder.start 应被调用一次");
+        assert_eq!(count_events(&p, "owner_enter"), 0, "不得产生 owner_enter 事件");
+
+        // 超过 hit_dedup_seconds=30s 后再次触发：同一陌生人簇 hits 正常累计
+        let mut rec2 = FakeRecorder::new();
+        let out2 = p.handle_trigger(input(1_031_000), Some(&mut rec2)).unwrap();
+        assert_eq!(out2.kind, "stranger_enter");
+        assert_eq!(out2.cluster_id, out1.cluster_id, "同一陌生人 embedding 应落入同一簇");
+        assert_eq!(out2.hits, 2, "陌生人簇 hits 应正常累计");
+        assert!(out2.video_started);
+        assert_eq!(count_events(&p, "stranger_enter"), 2);
+        assert_eq!(count_events(&p, "owner_enter"), 0);
+    }
+
+    #[test]
+    fn multi_frame_aggregation_isolated_per_template_in_pipeline() {
+        let root = temp_root("agg_key_isolation");
+        let mut store = TemplateStore::new();
+        let ea = basis(20);
+        store.add("甲", PersonKind::Known, ea.clone(), "base");
+        store.add("乙", PersonKind::Known, basis(21), "base");
+        // 第二帧对「乙」的余弦仅 0.20（< low=0.30），但全局混算会被「甲」的 1.0 抬到 >= high。
+        let mut vb = [0f32; EMBED_DIM];
+        vb[21] = 0.20;
+        vb[22] = (1.0 - 0.20f32 * 0.20).sqrt();
+        let eb = Embedding(vb).l2_normalized();
+        assert!(eb.cosine(&basis(21)) < 0.30, "乙自身相似度必须低于 low");
+        assert!(eb.cosine(&ea).abs() < 0.05, "乙与甲模板近似正交");
+
+        let mut p_parts = parts(
+            &root,
+            false,
+            "alert",
+            FakeRecognizer::new(vec![face(ea), face(eb)]),
+        );
+        p_parts.template_store = store;
+        let mut p = Pipeline::with_parts(p_parts);
+
+        let o1 = p.handle_trigger(input(2_000_000), None).unwrap();
+        assert_eq!(o1.kind, "known_enter", "甲 1.0 高分应高置信命中甲模板");
+        let o2 = p.handle_trigger(input(2_001_000), None).unwrap();
+        assert_eq!(o2.kind, "stranger_enter", "乙的低分不得被甲的高分聚合抬升为 Match: {}", o2.text);
+        assert_eq!(o2.name, None, "低置信乙不得继承模板姓名");
+    }
+
+    #[test]
+    fn t4_family_guest_pipeline_matrix_and_voice_identity() {
+        // Family 模板命中：本地事件 family_enter、不录像、不推送
+        let root_f = temp_root("t4_fam");
+        let mut sf = TemplateStore::new();
+        let ef = basis(11);
+        sf.add("妈妈", PersonKind::Family, ef.clone(), "base");
+        let mut pf = parts(&root_f, false, "alert", FakeRecognizer::new(vec![face(ef.clone())]));
+        pf.template_store = sf;
+        pf.notify.channels = Some(vec!["wecom_bot".into()]);
+        pf.notify.wecom_bot.events = true;
+        let mut p1 = Pipeline::with_parts(pf);
+        let mut rec1 = FakeRecorder::new();
+        let of = p1.handle_trigger(input(20_000_000), Some(&mut rec1)).unwrap();
+        assert_eq!(of.kind, "family_enter");
+        assert_eq!(of.label, "family");
+        assert_eq!(of.text, "妈妈（家人）进入房间");
+        assert!(!of.video_started && rec1.starts.is_empty(), "Family 不录像");
+        assert!(of.enqueued.is_empty(), "Family suppressed 不入队");
+        assert_eq!(count_pending(&p1), 0);
+        assert_eq!(count_events(&p1, "family_enter"), 1, "Family 仍落本地事件");
+
+        // Guest 模板命中：guest_enter、录像、入队推送
+        let root_g = temp_root("t4_guest");
+        let mut sg = TemplateStore::new();
+        let eg = basis(12);
+        sg.add("小陈", PersonKind::Guest, eg.clone(), "base");
+        let mut pg = parts(&root_g, false, "alert", FakeRecognizer::new(vec![face(eg.clone())]));
+        pg.template_store = sg;
+        pg.notify.channels = Some(vec!["wecom_bot".into()]);
+        pg.notify.wecom_bot.events = true;
+        let mut p2 = Pipeline::with_parts(pg);
+        let mut rec2 = FakeRecorder::new();
+        let og = p2.handle_trigger(input(20_100_000), Some(&mut rec2)).unwrap();
+        assert_eq!(og.kind, "guest_enter");
+        assert_eq!(og.label, "guest");
+        assert_eq!(og.text, "小陈（访客）进入房间");
+        assert_eq!(og.name.as_deref(), Some("小陈"));
+        assert!(og.video_started && !rec2.starts.is_empty(), "Guest 录像");
+        assert!(!og.enqueued.is_empty() && count_pending(&p2) == 1, "Guest 入队推送");
+
+        // Owner 模板命中：不录像但推照片，o.name 仍为 None，voice_identity_name 回退模板名
+        let root_o = temp_root("t4_owner_seam");
+        let mut so = TemplateStore::new();
+        let eo = basis(13);
+        so.add("爸爸", PersonKind::Owner, eo.clone(), "base");
+        let mut po = parts(&root_o, false, "alert", FakeRecognizer::new(vec![face(eo.clone())]));
+        po.template_store = so;
+        po.notify.channels = Some(vec!["wecom_bot".into()]);
+        po.notify.wecom_bot.events = true;
+        let mut p3 = Pipeline::with_parts(po);
+        let mut rec3 = FakeRecorder::new();
+        let oo = p3.handle_trigger(input(20_200_000), Some(&mut rec3)).unwrap();
+        assert_eq!(oo.kind, "owner_enter");
+        assert_eq!(oo.name, None, "Owner outcome.name 保持 None 契约");
+        assert!(!oo.video_started, "Owner 不录像");
+        assert!(!oo.enqueued.is_empty(), "Owner 推照片文字入队非空");
+        let vname = p3.voice_identity_name(&oo);
+        assert_eq!(vname.as_deref(), Some("爸爸"), "voice_identity_name 应回退 owner 模板名");
+
+        let mut app = rw_core::AppConfig::default();
+        app.voice = Some(serde_yaml::from_str(r#"enabled: true
+text: 全局默认
+rules:
+  - name: 爸爸
+    kind: owner
+    text: '欢迎{name}'
+    enabled: true
+"#).unwrap());
+        let vcfg = rw_aux::voice::VoiceConfig::from_app_config(&app);
+        let vd = rw_aux::voice::resolve_voice_decision(&vcfg, &rw_aux::voice::VoiceIdentity {
+            kind: &oo.kind, name: vname.as_deref(), cluster_id: oo.cluster_id, hits: oo.hits as u64,
+        });
+        assert!(vd.enabled && vd.text == "欢迎爸爸", "专属姓名规则应命中并渲染真名: {:?}", vd);
+    }
+
+    #[test]
+    fn t4_voice_identity_name_cluster_fallback() {
+        let root = temp_root("t4_vc_cluster");
+        let mut p = Pipeline::with_parts(parts(&root, false, "alert", FakeRecognizer::new(vec![])));
+        // 直接构造一个 cluster outcome：DB 中名字覆盖走聚类的亲友卡
+        let u = p.stranger.observe(
+            &basis(30),
+            ObserveMeta { quality: 0.8, source: "test".into(), face_path: None },
+            50_000,
+        ).unwrap();
+        p.stranger.name_person_as(u.person_id, "family", "小姨妈").unwrap();
+        let fake_out = PipelineOutcome {
+            jpg_path: root.join("x.jpg"), video_path: None, event_id: 1, kind: "family_enter".into(),
+            name: None, cluster_id: Some(u.cluster_id), label: "family".into(), text: String::new(),
+            hits: 1, prompt: false, prompt_event_id: None, enqueued: Vec::new(), dry_run: false,
+            video_started: false, video_error: None, template_error: None, recognition_error: None, face_detected: true,
+        };
+        assert_eq!(p.voice_identity_name(&fake_out).as_deref(), Some("小姨妈"));
+        // o.name 非空时优先
+        let named_out = PipelineOutcome { name: Some("显式名".into()), ..fake_out };
+        assert_eq!(p.voice_identity_name(&named_out).as_deref(), Some("显式名"));
     }
 }

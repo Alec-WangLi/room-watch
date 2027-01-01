@@ -178,7 +178,7 @@
     <div class="modal-body">
       <label class="form-row"><span>称呼</span><input id="mark-name" type="text" maxlength="32" placeholder="例如：小李" autocomplete="off"></label>
       <label class="form-row"><span>类型</span>
-        <select id="mark-kind"><option value="owner">本人</option><option value="family">家人</option><option value="guest" selected>访客</option></select>
+        <select id="mark-kind"><option value="owner">本人</option><option value="family">家人</option><option value="guest" selected>访客</option><option value="known">熟人（录像并提醒）</option></select>
       </label>
       <div class="error-block" id="mark-error" hidden></div>
       <p class="muted">标记后会把该人物较清晰的人脸特征加入该身份模板（不删除已有模板），越标越准，无需重启。</p>
@@ -273,14 +273,17 @@
       <section class="pd-section" id="pd-voice-section">
         <div class="pd-section-head"><h3>专属语音文案</h3></div>
         <p class="muted pd-hint">可用变量：{name}（名字）{kind}（身份）{hits}（次数）；留空则使用上级默认文案</p>
+        <div id="pd-voice-readonly" hidden></div>
+        <div id="pd-voice-edit-wrap">
         <textarea id="pd-voice-text" class="pd-voice-text" rows="3" maxlength="200" placeholder="默认文案"></textarea>
         <p class="pd-voice-status" id="pd-voice-status"></p>
         <label class="form-row"><span>冷却秒数（0–3600，留空沿用默认，0 表示不冷却）</span><input id="pd-voice-cooldown" type="number" min="0" max="3600" step="1" placeholder="默认"></label>
-        <label class="pd-check-row"><input type="checkbox" id="pd-voice-enabled"><span>对此人启用语音播报（取消勾选则此人触发时不语音播报，通知仍照常）</span></label>
+        <label class="pd-check-row"><input type="checkbox" id="pd-voice-enabled"><span>对此人启用语音播报（仅控制语音播报，不影响该身份本身的通知策略）</span></label>
         <div class="btn-row pd-btn-row">
           <button class="btn primary" type="button" id="pd-voice-save" data-action="pd-voice-save">保存专属文案</button>
           <button class="btn" type="button" id="pd-voice-reset" data-action="pd-voice-reset">恢复默认</button>
           <button class="btn" type="button" id="pd-voice-preview" data-action="pd-voice-preview">试听</button>
+        </div>
         </div>
       </section>
 

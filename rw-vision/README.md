@@ -11,7 +11,7 @@ export PATH="/d/Rust/cargo/bin:/d/Rust/mingw64/bin:$PATH"
 export RUSTUP_HOME='D:/Rust/rustup' CARGO_HOME='D:/Rust/cargo'
 export ORT_DYLIB_PATH='D:/Rust/onnxruntime/onnxruntime.dll'
 export CARGO_TARGET_DIR='D:/Rust/target/rw'
-cargo test --manifest-path Cargo.toml
+cargo test --manifest-path "C:/Users/Alec/Documents/WorkBuddy Data/room-watch开发/rw/Cargo.toml"
 ```
 
 可选：`cargo run --release --manifest-path ".../rw/Cargo.toml" --bin rw-vision-cli -- bench`

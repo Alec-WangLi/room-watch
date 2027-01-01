@@ -84,13 +84,13 @@ pub trait Transport: Send + Sync {
     ) -> Result<HttpResponse, String>;
 }
 
-/// HTTP 状态码分类：5xx/408/401/403/429 可重试；其余 4xx 永久失败（按 brief 口径）。
+/// HTTP 状态码分类：5xx/408/429 可重试；401/403（凭据失效）及其余 4xx 永久失败。
 pub fn classify_http(status: u16, body: &str) -> DeliveryResult {
     if (200..300).contains(&status) {
         return DeliveryResult::success();
     }
     let snippet: String = body.chars().take(200).collect();
-    let permanent = (400..500).contains(&status) && !matches!(status, 401 | 403 | 429);
+    let permanent = (400..500).contains(&status) && !matches!(status, 408 | 429);
     let msg = format!("HTTP {status}: {snippet}");
     if permanent { DeliveryResult::permanent(msg) } else { DeliveryResult::retryable(msg) }
 }
@@ -266,13 +266,13 @@ mod tests {
 
     #[test]
     fn http_failure_classification_matches_brief() {
-        // 4xx 非 401/403/429 → 永久失败
-        for code in [400, 404, 408, 422] {
+        // 4xx 非 429 → 永久失败（401/403 凭据失效不应无限重试）
+        for code in [400, 401, 403, 404, 422] {
             let r = classify_http(code, "bad");
             assert!(!r.ok && !r.retryable, "HTTP {code} 应永久失败: {r:?}");
         }
-        // 401/403/429 与 5xx → 可重试
-        for code in [401, 403, 429, 500, 502, 503] {
+        // 408 请求超时、429 限流 与 5xx → 可重试
+        for code in [408, 429, 500, 502, 503] {
             let r = classify_http(code, "x");
             assert!(!r.ok && r.retryable, "HTTP {code} 应可重试: {r:?}");
         }

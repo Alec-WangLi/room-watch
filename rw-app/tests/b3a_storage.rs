@@ -85,7 +85,11 @@ fn event_filter_where_categories_ranges_query_and_ids() {
     let f_str = EventFilter { kind_category: Some("stranger".into()), ..Default::default() };
     assert_eq!(list_event_ids_impl(&st, Some(f_str.clone()), None).unwrap(), vec![5, 4], "stranger_enter 与 stranger_mark_prompt 都属于 stranger");
     let f_unknown = EventFilter { kind_category: Some("alien".into()), ..Default::default() };
-    assert_eq!(list_event_ids_impl(&st, Some(f_unknown), None).unwrap().len(), 6, "未知类别忽略不加条件");
+    assert_eq!(
+        list_event_ids_impl(&st, Some(f_unknown), None).unwrap().len(),
+        0,
+        "T9：未知类别显式返回空集（不再静默忽略当全量）"
+    );
 
     let range = EventFilter { from_ts_ms: Some(2000), to_ts_ms: Some(5000), ..Default::default() };
     assert_eq!(list_event_ids_impl(&st, Some(range), None).unwrap(), vec![4, 3, 2], "左闭右开 [2000,5000)");

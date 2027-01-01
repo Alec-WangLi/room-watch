@@ -66,7 +66,7 @@ fn mark_person_on_demo_copy_updates_db_and_templates() {
 
     let after = list_people_impl(&st);
     let card = after.people.iter().find(|p| p.person_id == target.person_id).expect("person still listed");
-    assert_eq!(card.kind, "known", "DB person kind must become known");
+    assert_eq!(card.kind, "family", "DB person kind must become family");
     assert_eq!(card.name.as_deref(), Some("阿强"));
     eprintln!(
         "AFTER  person_id={} kind={} name={:?} templates_count={} templates_added={}",
@@ -79,7 +79,7 @@ fn mark_person_on_demo_copy_updates_db_and_templates() {
     let v: serde_json::Value = serde_json::from_str(&raw).unwrap();
     let arr = v["templates"].as_array().expect("templates array");
     assert!(!arr.is_empty());
-    assert!(arr.iter().any(|t| t["name"] == "阿强" && t["kind"] == "known"));
+    assert!(arr.iter().any(|t| t["name"] == "阿强" && t["kind"] == "family"));
     let first_emb: Vec<f32> = arr[0]["emb"].as_array().unwrap().iter().map(|x| x.as_f64().unwrap() as f32).collect();
     let mut v512 = [0f32; EMBED_DIM];
     let n = first_emb.len().min(EMBED_DIM);
@@ -96,7 +96,7 @@ fn mark_person_on_demo_copy_updates_db_and_templates() {
     }
     let (hit_name, hit_kind, sim) = store.best_match(&query).expect("template store should match new template");
     assert_eq!(hit_name, "阿强");
-    assert_eq!(hit_kind, PersonKind::Known);
+    assert_eq!(hit_kind, PersonKind::Family);
     assert!(sim > 0.99, "sim={sim}");
     eprintln!("TEMPLATES count={} best_match=({hit_name}, {hit_kind:?}, sim={sim:.4})", arr.len());
     eprintln!("DEMO_MARK_OK root={}", dst.display());

@@ -153,6 +153,7 @@ type AppInfo = {
   config_error?: string | null;
   selftest_page?: string | null;
   selftest?: boolean;
+  installed_layout?: boolean;
 };
 
 type PersonCard = {
@@ -234,6 +235,7 @@ type SettingsData = {
     last_ping_error?: string | null;
   };
   ui: { onboarded: boolean };
+  update_enabled: boolean;
 };
 
 type UpdateInfo = {
@@ -247,6 +249,7 @@ type UpdateInfo = {
   asset_name: string;
   asset_size: number;
   asset_url: string;
+  sha256?: string | null;
 };
 
 type UpdateProgress = {
@@ -291,6 +294,7 @@ type AutostartResult = {
 // ---------------------------------------------------------------- constants & state
 
 const PAGE = 50;
+const EVENTS_HARD_CAP = 1000;
 const CAPTURE_LIMIT = 500;
 const POLL_MS = 2000;
 let delOptPhotos = true;
@@ -316,6 +320,9 @@ const S = {
   eventsDone: false,
   eventsLoading: false,
   eventsErr: '',
+  eventsReqSeq: 0,
+  recentEvents: [] as EvLike[],
+  envWarnings: [] as string[],
   eventFilter: { kindCategory: 'all', fromDate: '', toDate: '', query: '' } as UiEventFilter,
   eventSelectMode: false,
   selectedEventIds: new Set<number>(),
@@ -390,12 +397,13 @@ function src(path: string | null | undefined): string {
 }
 
 function fmtHms(time: string): string {
-  if (!/^\d{6}$/.test(time)) return time;
+  // 兼容新 HHMMSS_mmm_NNNN 与旧 HHMMSS：卡片只显示 HH:MM:SS，不露出带下划线的编码
+  if (!/^\d{6}(?:_|$)/.test(time)) return time;
   return `${time.slice(0, 2)}:${time.slice(2, 4)}:${time.slice(4, 6)}`;
 }
 
 function fmtHmsShort(time: string): string {
-  if (!/^\d{6}$/.test(time)) return time;
+  if (!/^\d{6}(?:_|$)/.test(time)) return time;
   return `${time.slice(0, 2)}:${time.slice(2, 4)}`;
 }
 
@@ -463,7 +471,9 @@ function eventTitle(e: EvLike): string {
   if (isPromptEv(e)) return '身份标记提醒';
   const k = e.kind.toLowerCase();
   if (k.includes('owner') || e.label === 'owner') return '本人回到房间';
-  if (k.includes('known') || e.label === 'known') return `${e.name || '已知访客'}进入房间`;
+  if (k.includes('family') || e.label === 'family') return `${e.name || '家人'}（家人）进入房间`;
+  if (k.includes('guest') || e.label === 'guest') return `${e.name || '访客'}（访客）进入房间`;
+  if (k.includes('known') || e.label === 'known') return `${e.name || '熟人'}进入房间`;
   if (k.includes('stranger') || e.label === 'stranger') return '陌生人进入房间';
   if (e.label === 'blocked') return '已拉黑人员出现';
   if (e.label === 'ignored') return '已忽略人员出现';
@@ -474,7 +484,9 @@ function eventTitle(e: EvLike): string {
 function eventChipText(e: EvLike): string {
   if (isPromptEv(e)) return '身份标记提醒';
   if (e.label === 'owner' || e.kind.includes('owner')) return '本人';
-  if (e.label === 'known' || e.kind.includes('known')) return e.name || '已知访客';
+  if (e.label === 'family' || e.kind.includes('family')) return '家人';
+  if (e.label === 'guest' || e.kind.includes('guest')) return '访客';
+  if (e.label === 'known' || e.kind.includes('known')) return e.name || '熟人';
   if (e.label === 'stranger' || e.kind.includes('stranger')) {
     return e.hits > 1 ? `陌生人 · 第 ${e.hits} 次` : '陌生人 · 待辨认';
   }
@@ -485,8 +497,10 @@ function eventChipText(e: EvLike): string {
 
 function eventSub(e: EvLike): string {
   if (isPromptEv(e)) return '这个陌生人已被多次拍到，等待标记身份';
-  if (e.label === 'owner' || e.kind.includes('owner')) return '本人 · 仅存证';
-  if (e.label === 'known' || e.kind.includes('known')) return '已标记访客';
+  if (e.label === 'owner' || e.kind.includes('owner')) return '本人 · 照片存证与提醒';
+  if (e.label === 'family' || e.kind.includes('family')) return '家人 · 本地留存不推送不录像';
+  if (e.label === 'guest' || e.kind.includes('guest')) return '访客 · 录像并提醒';
+  if (e.label === 'known' || e.kind.includes('known')) return '熟人 · 录像并提醒';
   if (e.label === 'stranger' || e.kind.includes('stranger')) {
     return e.hits > 1 ? `未标记 · 第 ${e.hits} 次出现` : '未标记身份';
   }
@@ -497,7 +511,8 @@ function eventSub(e: EvLike): string {
 
 function eventResult(e: EvLike): string {
   if (isPromptEv(e)) return '等待标记身份';
-  if (e.label === 'owner') return '仅存证';
+  if (e.label === 'owner' || e.kind.includes('owner')) return '照片存证与提醒';
+  if (e.label === 'family' || e.kind.includes('family')) return '本地留存';
   if (e.label === 'blocked') return '已拉黑';
   if (e.label === 'ignored') return '已忽略';
   if (e.kind === 'demo') return '示例记录';
@@ -509,8 +524,14 @@ function personChip(e: EvLike): string {
   if (e.label === 'owner' || e.kind.includes('owner')) {
     return `<span class="chip green">${esc(e.name || '本人')}</span>`;
   }
+  if (e.label === 'family' || e.kind.includes('family')) {
+    return `<span class="chip blue">${esc(e.name || '家人')}</span>`;
+  }
+  if (e.label === 'guest' || e.kind.includes('guest')) {
+    return `<span class="chip blue">${esc(e.name || '访客')}</span>`;
+  }
   if (e.label === 'known' || e.kind.includes('known')) {
-    return `<span class="chip blue">${esc(e.name || '已知访客')}</span>`;
+    return `<span class="chip blue">${esc(e.name || '熟人')}</span>`;
   }
   if (e.label === 'stranger' || e.kind.includes('stranger')) {
     const extra = e.hits > 1 ? ` · 第 ${e.hits} 次` : '';
@@ -523,11 +544,45 @@ function personChip(e: EvLike): string {
 
 // ---------------------------------------------------------------- status helpers
 
+/** T9：事件加载响应竞态判定——响应携带的请求序号不是当前最新请求序号时，不得写入状态。 */
+export function shouldApplyEventsResponse(seq: number, current: number): boolean {
+  return seq === current;
+}
+
+/** T9：刷新替换事件列表后，已选集与新可见 id 集合求交集，批量操作只含当前可见行。 */
+export function intersectSelected(
+  selected: ReadonlySet<number>,
+  visibleIds: readonly number[],
+): Set<number> {
+  const vis = new Set(visibleIds);
+  const out = new Set<number>();
+  for (const id of selected) {
+    if (vis.has(id)) out.add(id);
+  }
+  return out;
+}
+
+/** T9：hero 背景/标题/chips/「查看录像」必须取同一事件对象——优先取带媒体（抓拍图或录像）的最近事件。 */
+export function pickHeroEvent<T extends { snapshot_path?: string | null; video_path?: string | null }>(
+  events: readonly T[],
+): T | undefined {
+  return events.find((e) => !!e.snapshot_path || !!e.video_path);
+}
+
+/** T9：状态行如实反映 dry_run：外部以 --dry-run 启动时不显示「受保护中」。 */
+export function statusLineSuffix(
+  status: { online?: boolean; paused?: boolean; dry_run?: boolean | null } | null,
+): string {
+  if (status && status.online) return status.dry_run ? 'dry-run 运行中（不推送）' : '受保护中';
+  if (status && status.paused) return '已暂停';
+  return '离线';
+}
+
 function statusInfo(): { cls: 'online' | 'paused' | 'offline'; text: string } {
   const st = S.status;
-  if (st && st.online) return { cls: 'online', text: '受保护中' };
-  if (st && st.paused) return { cls: 'paused', text: '已暂停' };
-  return { cls: 'offline', text: '离线' };
+  if (st && st.online) return { cls: 'online', text: statusLineSuffix(st) };
+  if (st && st.paused) return { cls: 'paused', text: statusLineSuffix(st) };
+  return { cls: 'offline', text: statusLineSuffix(st) };
 }
 
 function ageText(): string {
@@ -690,57 +745,86 @@ function renderOverview(): void {
   }
   const st = S.status;
   const latestDay = S.captures[0];
-  const cap: CaptureItem | undefined = latestDay?.items[0];
-  const latestEv: EvLike | undefined = S.events[0] || st?.recent_events?.[0];
+  const fallbackCap: CaptureItem | undefined = latestDay?.items[0];
+  // 概览「最近事件」与 hero 一律读无条件最近事件查询，不读带筛选残留的 S.events（T9）
+  const recentPool: EvLike[] = S.recentEvents.length > 0
+    ? S.recentEvents.slice(0, 20)
+    : (st?.recent_events ?? []).slice(0, 20);
+  const heroEv: EvLike | undefined = pickHeroEvent(recentPool);
   const pending = S.vision?.stranger_pending ?? 0;
 
-  // --- hero
-  const stamp = cap && latestDay ? `${latestDay.date} ${fmtHms(cap.time)}` : '暂无抓拍';
-  const heroVisual = cap
-    ? `<img class="hero-img" src="${esc(src(cap.jpg))}" alt="最近一次抓拍" data-fallback>`
-    : FIGURE_SVG;
+  // --- hero（背景/标题/chips/「查看录像」取同一事件对象；无带媒体事件时退回纯抓拍展示，不跨对象拼接）
+  const stamp = heroEv
+    ? fmtFull(heroEv.ts_ms)
+    : fallbackCap && latestDay
+      ? `${latestDay.date} ${fmtHms(fallbackCap.time)}`
+      : '暂无抓拍';
+  const heroVisual = heroEv?.snapshot_path
+    ? `<img class="hero-img" src="${esc(src(heroEv.snapshot_path))}" alt="最近一次抓拍" data-fallback>`
+    : !heroEv && fallbackCap
+      ? `<img class="hero-img" src="${esc(src(fallbackCap.jpg))}" alt="最近一次抓拍" data-fallback>`
+      : FIGURE_SVG;
   const tags: string[] = [];
-  if (latestEv) tags.push(`<span class="chip glass">${esc(eventChipText(latestEv))}</span>`);
-  if (cap?.mp4) tags.push('<span class="chip glass">含录像</span>');
-  else if (cap?.mp4_pending) tags.push('<span class="chip glass">录像生成中</span>');
+  if (heroEv) tags.push(`<span class="chip glass">${esc(eventChipText(heroEv))}</span>`);
+  if (heroEv?.video_path) tags.push('<span class="chip glass">含录像</span>');
+  else if (heroEv?.video_pending) tags.push('<span class="chip glass">录像生成中</span>');
+  else if (!heroEv && fallbackCap?.mp4) tags.push('<span class="chip glass">含录像</span>');
+  else if (!heroEv && fallbackCap?.mp4_pending) tags.push('<span class="chip glass">录像生成中</span>');
 
-  const meta = cap && latestDay
-    ? `${latestDay.date} ${fmtHms(cap.time)} · 已留存 1 张照片${cap.mp4 ? ' + 录像' : cap.mp4_pending ? ' · 录像生成中' : ''}`
-    : latestEv
-      ? `${fmtFull(latestEv.ts_ms)} · 暂无抓拍图片`
+  const meta = heroEv
+    ? `${fmtFull(heroEv.ts_ms)} · ${heroEv.snapshot_path ? '含抓拍照片' : '暂无抓拍照片'}${heroEv.video_path ? ' + 录像' : ''}`
+    : fallbackCap && latestDay
+      ? `${latestDay.date} ${fmtHms(fallbackCap.time)} · 已留存 1 张照片${fallbackCap.mp4 ? ' + 录像' : fallbackCap.mp4_pending ? ' · 录像生成中' : ''}`
       : '还没有抓拍记录';
 
   const heroChips: string[] = [];
-  if (latestEv) {
-    if (isPromptEv(latestEv)) {
+  if (heroEv) {
+    if (isPromptEv(heroEv)) {
       heroChips.push('<span class="chip amber">身份标记提醒</span>');
-    } else if (latestEv.label === 'owner') {
+    } else if (heroEv.label === 'owner') {
       heroChips.push('<span class="chip green">本人</span>');
-    } else if (latestEv.label === 'known') {
-      heroChips.push(`<span class="chip blue">${esc(latestEv.name || '已知访客')}</span>`);
-    } else if (latestEv.label === 'stranger') {
-      if (latestEv.hits > 1) heroChips.push(`<span class="chip amber">第 ${latestEv.hits} 次出现</span>`);
+    } else if (heroEv.label === 'family' || heroEv.kind.includes('family')) {
+      heroChips.push('<span class="chip blue">家人</span>');
+    } else if (heroEv.label === 'guest' || heroEv.kind.includes('guest')) {
+      heroChips.push(`<span class="chip blue">${esc(heroEv.name || '访客')}</span>`);
+    } else if (heroEv.label === 'known') {
+      heroChips.push(`<span class="chip blue">${esc(heroEv.name || '熟人')}</span>`);
+    } else if (heroEv.label === 'stranger') {
+      if (heroEv.hits > 1) heroChips.push(`<span class="chip amber">第 ${heroEv.hits} 次出现</span>`);
       heroChips.push('<span class="chip gray">未标记身份</span>');
     }
-    heroChips.push(`<span class="chip gray">${esc(fmtDateTime(latestEv.ts_ms))}</span>`);
+    heroChips.push(`<span class="chip gray">${esc(fmtDateTime(heroEv.ts_ms))}</span>`);
   }
 
   const heroButtons: string[] = [];
-  if (cap) {
-    const title = latestEv ? eventTitle(latestEv) : stamp;
-    const sub = `${stamp}${latestEv ? ' · ' + eventSub(latestEv) : ''}`;
-    if (cap.mp4) {
+  if (heroEv?.snapshot_path || heroEv?.video_path) {
+    const title = eventTitle(heroEv);
+    const sub = `${fmtFull(heroEv.ts_ms)} · ${eventSub(heroEv)}`;
+    if (heroEv.video_path) {
       heroButtons.push(
-        `<button class="btn primary" type="button" data-action="open-media" data-jpg="${esc(cap.jpg)}" data-mp4="${esc(cap.mp4)}" data-title="${esc(title)}" data-sub="${esc(sub)}">查看录像</button>`,
+        `<button class="btn primary" type="button" data-action="open-media" data-jpg="${esc(heroEv.snapshot_path ?? '')}" data-mp4="${esc(heroEv.video_path)}" data-title="${esc(title)}" data-sub="${esc(sub)}">查看录像</button>`,
       );
       heroButtons.push(
-        `<button class="btn" type="button" data-action="open-media" data-jpg="${esc(cap.jpg)}" data-mp4="" data-title="${esc(title)}" data-sub="${esc(sub)}">查看照片</button>`,
+        `<button class="btn" type="button" data-action="open-media" data-jpg="${esc(heroEv.snapshot_path ?? '')}" data-mp4="" data-title="${esc(title)}" data-sub="${esc(sub)}">查看照片</button>`,
       );
     } else {
       heroButtons.push(
-        `<button class="btn primary" type="button" data-action="open-media" data-jpg="${esc(cap.jpg)}" data-mp4="" data-title="${esc(title)}" data-sub="${esc(sub)}">查看照片</button>`,
+        `<button class="btn primary" type="button" data-action="open-media" data-jpg="${esc(heroEv.snapshot_path ?? '')}" data-mp4="" data-title="${esc(title)}" data-sub="${esc(sub)}">查看照片</button>`,
       );
-      if (cap.mp4_pending) {
+    }
+  } else if (fallbackCap) {
+    if (fallbackCap.mp4) {
+      heroButtons.push(
+        `<button class="btn primary" type="button" data-action="open-media" data-jpg="${esc(fallbackCap.jpg)}" data-mp4="${esc(fallbackCap.mp4)}" data-title="${esc(stamp)}" data-sub="">查看录像</button>`,
+      );
+      heroButtons.push(
+        `<button class="btn" type="button" data-action="open-media" data-jpg="${esc(fallbackCap.jpg)}" data-mp4="" data-title="${esc(stamp)}" data-sub="">查看照片</button>`,
+      );
+    } else {
+      heroButtons.push(
+        `<button class="btn primary" type="button" data-action="open-media" data-jpg="${esc(fallbackCap.jpg)}" data-mp4="" data-title="${esc(stamp)}" data-sub="">查看照片</button>`,
+      );
+      if (fallbackCap.mp4_pending) {
         heroButtons.push('<button class="btn" type="button" disabled>录像生成中…</button>');
       }
     }
@@ -758,7 +842,7 @@ function renderOverview(): void {
     </div>
     <div class="hero-body">
       <span class="eyebrow">最近一次抓拍</span>
-      <h2>${esc(latestEv ? eventTitle(latestEv) : '暂无抓拍记录')}</h2>
+      <h2>${esc(heroEv ? eventTitle(heroEv) : '暂无抓拍记录')}</h2>
       <p class="meta">${esc(meta)}</p>
       <div class="chips">${heroChips.join('')}</div>
       <div class="btn-row">${heroButtons.join('')}</div>
@@ -785,7 +869,7 @@ function renderOverview(): void {
   </div>`;
 
   // --- callout (stranger prompt)
-  const promptEv = S.events.find((e) => isPromptEv(e));
+  const promptEv = S.recentEvents.find((e) => isPromptEv(e));
   const maxHits = Math.max(0, ...(S.vision?.strangers ?? []).map((s) => s.hits));
   let callout = '';
   if (pending > 0 || promptEv) {
@@ -805,7 +889,7 @@ function renderOverview(): void {
   }
 
   // --- recent events (5)
-  const recent: EvLike[] = S.events.length > 0 ? S.events.slice(0, 5) : (st?.recent_events ?? []).slice(0, 5);
+  const recent: EvLike[] = recentPool.slice(0, 5);
   const rowsHtml = recent.length > 0
     ? recent.map((e, i) => {
         const hasMedia = !!(e.snapshot_path || e.video_path);
@@ -832,7 +916,7 @@ function renderOverview(): void {
     : '';
 
   const firstRunHint =
-    !latestEv && totalShots === 0
+    !heroEv && !fallbackCap && totalShots === 0
       ? `<div class="card callout" id="first-run-hint">
       <div class="ico">
         <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 3l1.8 4.2L18 9l-4.2 1.8L12 15l-1.8-4.2L6 9l4.2-1.8z"/><path d="M18.5 15.5l.8 1.8 1.8.8-1.8.8-.8 1.8-.8-1.8-1.8-.8 1.8-.8z"/></svg>
@@ -873,10 +957,14 @@ function renderEvents(): void {
     if (cur) filterDrafts.push([id, cur.value]);
   }
   const kindOpts: Array<[UiEventFilter['kindCategory'], string]> = [
-    ['all', '全部类别'],
+    ['all', '全部'],
     ['owner', '本人'],
+    ['family', '家人'],
+    ['guest', '访客'],
     ['known', '熟人'],
     ['stranger', '陌生人'],
+    ['blocked', '已拉黑'],
+    ['ignored', '已忽略'],
   ];
   const filterBar = `<div class="toolbar event-filter-bar">
     <select id="event-filter-kind" aria-label="事件类别">${kindOpts.map(([v, t]) => `<option value="${v}"${f.kindCategory === v ? ' selected' : ''}>${t}</option>`).join('')}</select>
@@ -886,7 +974,7 @@ function renderEvents(): void {
     <button class="btn small primary" type="button" data-action="events-apply-filter">筛选</button>
     <button class="btn small" type="button" data-action="events-reset-filter">重置</button>
     <span class="spacer"></span>
-    <span class="muted">${S.eventsDone ? `共 ${S.events.length} 条` : `已加载 ${S.events.length} 条`}</span>
+    <span class="muted">${S.eventsDone ? `共 ${S.events.length} 条` : `已加载 ${S.events.length} 条`}${S.events.length >= EVENTS_HARD_CAP ? '（已达单次加载上限 1000）' : ''}</span>
     <button class="btn small" type="button" data-action="refresh-events">刷新</button>
   </div>`;
 
@@ -940,11 +1028,14 @@ function renderEvents(): void {
           .join('')
       : `<tr><td colspan="${colCount}" class="empty-cell">没有符合筛选条件的事件</td></tr>`;
 
+    const capNotice = S.events.length >= EVENTS_HARD_CAP
+      ? '<div class="load-more muted">已达单次加载上限 1000 条，请用筛选缩小范围后查看更早的事件</div>'
+      : '';
     const more = S.events.length === 0
       ? ''
-      : S.eventsDone
+      : capNotice || (S.eventsDone
         ? '<div class="load-more muted">已加载全部</div>'
-        : `<div class="load-more"><button class="btn" type="button" data-action="load-more-events"${S.eventsLoading ? ' disabled' : ''}>${S.eventsLoading ? '加载中…' : '加载更多'}</button></div>`;
+        : `<div class="load-more"><button class="btn" type="button" data-action="load-more-events"${S.eventsLoading ? ' disabled' : ''}>${S.eventsLoading ? '加载中…' : '加载更多'}</button></div>`);
     tableHtml = `<div class="card" style="overflow:hidden">
       <table class="events">
         <thead><tr>${headChk}<th>时间</th><th>事件</th><th>人物</th><th>处理</th></tr></thead>
@@ -983,7 +1074,7 @@ function applyEventFilterInputs(): void {
   const qEl = document.getElementById('event-filter-q') as HTMLInputElement | null;
   const k = kindEl?.value || 'all';
   const next: UiEventFilter = {
-    kindCategory: (k === 'owner' || k === 'known' || k === 'stranger' ? k : 'all') as UiEventFilter['kindCategory'],
+    kindCategory: (['all', 'owner', 'family', 'guest', 'known', 'stranger', 'blocked', 'ignored'].includes(k) ? k : 'all') as UiEventFilter['kindCategory'],
     fromDate: fromEl?.value || '',
     toDate: toEl?.value || '',
     query: qEl?.value || '',
@@ -1150,6 +1241,7 @@ async function cleanOlderEvents(): Promise<void> {
       toast('该时间段内没有可清理的事件');
       return;
     }
+    if (ids.length >= 20000) toast('时间段内事件较多，本次仅清理最近 20000 条（可分多次执行）');
     await confirmAndDeleteEvents(ids, { deletePhotos: true, deleteVideos: true });
   } catch (e) {
     toast(`查询待清理事件失败：${String(e)}`);
@@ -1396,7 +1488,7 @@ function renderAlbum(): void {
         <div class="grid-album">${shots}</div>`;
     })
     .join('');
-  el.innerHTML = html;
+  el.innerHTML = `${html}<div class="load-more muted">相册仅显示最近 ${CAPTURE_LIMIT} 张抓拍，更早的照片仍按保留策略留存于磁盘</div>`;
   hookImgFallbacks(el);
 }
 
@@ -1404,16 +1496,19 @@ function renderAlbum(): void {
 
 const PERSON_CHIP: Record<string, { cls: string; text: string }> = {
   owner: { cls: 'green', text: '本人' },
-  known: { cls: 'blue', text: '已知访客' },
+  family: { cls: 'blue', text: '家人' },
+  guest: { cls: 'blue', text: '访客' },
+  known: { cls: 'blue', text: '熟人' },
   stranger: { cls: 'amber', text: '待辨认' },
   ignored: { cls: 'gray', text: '已忽略' },
   blocked: { cls: 'red', text: '已拉黑' },
 };
 
-function personFilterKey(kind: string): 'owner' | 'known' | 'pending' {
+function personFilterKey(kind: string): 'owner' | 'known' | 'pending' | 'other' {
   if (kind === 'owner') return 'owner';
-  if (kind === 'known') return 'known';
-  return 'pending';
+  if (kind === 'family' || kind === 'guest' || kind === 'known') return 'known';
+  if (kind === 'stranger') return 'pending';
+  return 'other'; // ignored / blocked 不混入待辨认，仅在「全部」可见
 }
 
 function personCardHtml(p: PersonCard, idx: number): string {
@@ -1430,7 +1525,7 @@ function personCardHtml(p: PersonCard, idx: number): string {
     : esc(initial);
   let sub = '';
   if (p.kind === 'owner') sub = `已注册 · ${p.templates_count} 个模板（含暗光模板）`;
-  else if (p.kind === 'known') sub = `已标记为${p.kind === 'known' ? '已知访客' : '人物'} · 出现 ${p.hits} 次 · 最近 ${fmtShort(p.last_seen)}`;
+  else if (p.kind === 'family' || p.kind === 'guest' || p.kind === 'known') sub = `已标记为${PERSON_CHIP[p.kind].text} · 出现 ${p.hits} 次 · 最近 ${fmtShort(p.last_seen)}`;
   else if (p.kind === 'stranger') sub = `首见 ${fmtShort(p.first_seen)} · 最近 ${fmtShort(p.last_seen)} · 出现 ${p.hits} 次`;
   else if (p.kind === 'ignored') sub = `已忽略 · 出现 ${p.hits} 次 · 最近 ${fmtShort(p.last_seen)}`;
   else if (p.kind === 'blocked') sub = `已拉黑 · 出现 ${p.hits} 次 · 最近 ${fmtShort(p.last_seen)}`;
@@ -1442,9 +1537,13 @@ function personCardHtml(p: PersonCard, idx: number): string {
     actions.push(`<button class="btn ghost small" type="button" data-action="ignore-person" data-person-id="${p.person_id}">忽略</button>`);
     actions.push(`<button class="btn ghost small" type="button" data-action="block-person" data-person-id="${p.person_id}">拉黑</button>`);
   }
-  if (p.kind === 'known' || p.kind === 'owner') {
-    // 已登记身份的「再次增强」入口：复用同一标记弹层（预填原身份/称呼）
+  if (p.kind === 'family' || p.kind === 'guest' || p.kind === 'known') {
+    actions.push(`<button class="btn primary small" type="button" data-action="open-mark" data-person-id="${p.person_id}">修改身份</button>`);
     actions.push(`<button class="btn ghost small" type="button" data-action="open-mark" data-person-id="${p.person_id}">增强特征</button>`);
+  } else if (p.kind === 'owner') {
+    actions.push(`<button class="btn ghost small" type="button" data-action="open-mark" data-person-id="${p.person_id}">增强特征</button>`);
+  } else if (p.kind === 'ignored' || p.kind === 'blocked') {
+    actions.push(`<button class="btn small" type="button" data-action="restore-person" data-person-id="${p.person_id}">恢复为待辨认</button>`);
   }
   if (p.recent_embedding_id != null) {
     actions.push(`<button class="btn ghost small" type="button" data-action="split-person" data-person-id="${p.person_id}" data-embedding-id="${p.recent_embedding_id}">拆分最近一次</button>`);
@@ -1477,7 +1576,7 @@ function renderPeople(): void {
 
   const seg = (['all', 'owner', 'known', 'pending'] as const)
     .map((k) => {
-      const text = k === 'all' ? '全部' : k === 'owner' ? '本人' : k === 'known' ? '已知' : '待辨认';
+      const text = k === 'all' ? '全部' : k === 'owner' ? '本人' : k === 'known' ? '亲友' : '待辨认';
       return `<button type="button" class="${f === k ? 'on' : ''}" data-action="people-filter" data-filter="${k}">${text}</button>`;
     })
     .join('');
@@ -1551,22 +1650,23 @@ function syncMarkKind(): void {
   }
 }
 
-function openMarkModal(p: PersonCard): void {
+function openMarkModal(p: PersonCard, suggestedName?: string): void {
   S.markTarget = p;
   const sub =
     p.kind === 'owner'
       ? `为本人${p.name ? `「${p.name}」` : ''}增强特征`
-      : p.kind === 'known' && p.name
-        ? `为「${p.name}」增强特征 / 更新称呼`
-        : `为待辨认人物 #${p.person_id} 标记称呼`;
+      : (p.kind === 'family' || p.kind === 'guest' || p.kind === 'known') && p.name
+        ? `为「${p.name}」增强特征 / 修改身份`
+        : p.kind === 'ignored' || p.kind === 'blocked'
+          ? `为已标记人物 #${p.person_id} 修改身份`
+          : `为待辨认人物 #${p.person_id} 标记称呼`;
   $('mark-modal-sub').textContent = `${sub} · 出现 ${p.hits} 次`;
-  ($('mark-name') as HTMLInputElement).value = p.name || '';
-  // 已登记身份合理预选：owner → 本人；known → 家人；陌生人默认访客
+  const initialKind = (['owner', 'family', 'guest', 'known'].includes(p.kind) ? p.kind : 'guest') as string;
   const kindSel = $('mark-kind') as HTMLSelectElement;
-  kindSel.value = p.kind === 'owner' ? 'owner' : p.kind === 'known' ? 'family' : 'guest';
+  kindSel.value = initialKind;
   syncMarkKind();
-  if (p.kind !== 'owner' && p.kind !== 'known') {
-    ($('mark-name') as HTMLInputElement).value = p.name || '';
+  if (initialKind !== 'owner') {
+    ($('mark-name') as HTMLInputElement).value = suggestedName !== undefined ? suggestedName : (p.name || '');
   }
   const err = $('mark-error');
   err.hidden = true;
@@ -1638,7 +1738,7 @@ async function refreshPeopleRelated(): Promise<void> {
   hookImgFallbacks($('view-overview'));
 }
 
-async function doPersonAction(p: PersonCard, action: 'ignore' | 'block' | 'split', embeddingId?: number): Promise<void> {
+async function doPersonAction(p: PersonCard, action: 'ignore' | 'block' | 'split' | 'restore', embeddingId?: number): Promise<void> {
   try {
     const req: Record<string, unknown> = { person_id: p.person_id, cluster_id: p.cluster_id, action };
     if (embeddingId != null) req.embedding_id = embeddingId;
@@ -1722,18 +1822,12 @@ function baselineFor(key: string, s: SettingsData): string | number | boolean {
       return s.notify.wecom_bot.events;
     case 'notify_webhook_events':
       return s.notify.webhook.events;
-    case 'notify_webhook_digest':
-      return s.notify.webhook.digest;
     case 'notify_wxpusher_uid':
       return s.notify.wxpusher.uid ?? '';
     case 'notify_wxpusher_events':
       return s.notify.wxpusher.events;
-    case 'notify_wxpusher_digest':
-      return s.notify.wxpusher.digest;
     case 'notify_serverchan_events':
       return s.notify.serverchan.events;
-    case 'notify_serverchan_digest':
-      return s.notify.serverchan.digest;
     case 'snapshot_keep_days':
       return s.snapshot.keep_days;
     case 'storage_max_total_gb':
@@ -1812,6 +1906,7 @@ function localValidate(key: string, raw: string): string {
   }
   if (key === 'camera_source') {
     const t = raw.trim();
+    if (t !== '' && t.includes('***')) return '地址含掩码 ***，请粘贴完整地址（含完整密码）或留空清空';
     if (t.length > 1024) return '地址过长（最多 1024 字符）';
     if (/[\u0000-\u001f\u007f]/.test(t)) return '不能包含控制字符';
     return '';
@@ -2010,13 +2105,20 @@ function updateBlockInner(): string {
       <span class="set-hint">正在下载 v${esc(p.version || info?.latest_version || '')} · ${pct}% · ${esc(fmtBytes(p.downloaded))} / ${esc(fmtBytes(p.total))}</span>
     </div>`;
   } else if (installing) {
-    statusHtml += `<div class="update-progress"><span class="update-status">正在安装并重启…</span></div>`;
+    statusHtml += `<div class="update-progress"><span class="set-hint">安装程序已启动，覆盖安装期间界面与监控会被短暂关闭；安装成功后将自动重新打开界面（若主动停止过监控则保持停止）</span></div>`;
   } else if (p?.status === 'error') {
     statusHtml += `<div class="update-progress"><span class="update-err">下载失败：${esc(p.error || '未知错误')}</span></div>`;
   }
   if (S.updateActionErr) statusHtml += `<span class="update-err">${esc(S.updateActionErr)}</span>`;
 
-  const showDownload = !!info && info.has_update && !downloading && !installing;
+  const isPortable = S.appInfo?.installed_layout === false;
+  if (isPortable) {
+    statusHtml += `<div class="set-hint">当前为绿色便携版，请下载新版 zip 手动解压覆盖（后端亦已禁用安装器一键更新）。请在 GitHub Releases 页面下载对应版本 zip 包。</div>`;
+  }
+  const autoUpdText = S.settings?.update_enabled
+    ? '后台自动检查更新：开启；手动「检查更新」按钮不受影响'
+    : '后台自动检查更新：关闭（可在 config.yaml 的 update.enabled 开启）；手动「检查更新」按钮不受影响';
+  const showDownload = !isPortable && !!info && info.has_update && !downloading && !installing;
   const downloadLabel = p?.status === 'error' || S.updateActionErr ? '重试下载并安装' : '下载并安装';
   return `<div class="lab">软件更新</div>
     <div class="ctl">
@@ -2026,6 +2128,7 @@ function updateBlockInner(): string {
         ${showDownload ? `<button class="btn small primary" type="button" data-action="download-update">${downloadLabel}</button>` : ''}
       </div>
       ${statusHtml}
+      <div class="set-hint">${esc(autoUpdText)}</div>
     </div>`;
 }
 
@@ -2103,6 +2206,47 @@ function openVersionEntry(): void {
   }, 60);
 }
 
+function autostartRowHtml(): string {
+  const auto = S.autostart;
+  const autoLabel = S.autostartBusy
+    ? '处理中…'
+    : !auto
+      ? '读取中…'
+      : auto.message === '读取开机自启失败'
+        ? '读取失败'
+        : auto.enabled
+          ? '已开启（点击关闭）'
+          : '已关闭（点击开启）';
+  const autoHint = auto?.error
+    ? `${auto.message ? `${auto.message}：` : '错误：'}${auto.error}`
+    : auto?.ok
+      ? `当前用户启动项（${auto.key || 'HKCU Run'}）`
+      : auto?.message || '';
+  const watchdogText = auto && (auto.ok || auto.watchdog_error)
+    ? `${auto.watchdog_enabled ? '看门狗：已启用' : '看门狗：未启用'}${auto.watchdog_error ? ` · ${auto.watchdog_error}` : ''}`
+    : '';
+  return `<div class="set-row" id="autostart-row">
+      <div class="lab">开机自启与崩溃守护</div>
+      <div class="ctl">
+        <div class="ctl-inline">
+          <button class="btn small${auto?.enabled ? ' primary' : ''}" type="button" data-action="toggle-autostart"${S.autostartBusy ? ' disabled' : ''}>${esc(autoLabel)}</button>
+          <span class="set-hint">${esc(autoHint)}</span>
+        </div>
+        ${watchdogText ? `<span class="set-hint">${esc(watchdogText)}</span>` : ''}
+      </div>
+    </div>`;
+}
+
+/// 只局部刷新开机自启行 DOM，避免整页 renderSettings 丢失其它设置组未保存草稿。
+function refreshAutostartRow(): void {
+  const row = document.getElementById('autostart-row');
+  if (row) {
+    row.outerHTML = autostartRowHtml();
+  } else {
+    renderSettings();
+  }
+}
+
 function renderSettings(): void {
   const el = $('view-settings');
   if (!S.loaded) {
@@ -2119,7 +2263,7 @@ function renderSettings(): void {
   }
   const st = S.status;
   const info = statusInfo();
-  const statusText = `${info.text}${st?.heartbeat_age_seconds != null ? ` · 心跳 ${ageText()}` : ''}${st?.paused ? ' · 已暂停' : ''}`;
+  const statusText = `${info.text}${st?.dry_run ? ' · 不推送（--dry-run）' : ''}${st?.heartbeat_age_seconds != null ? ` · 心跳 ${ageText()}` : ''}${st?.paused ? ' · 已暂停' : ''}`;
 
   // ---- 监控
   const monitorRows = `<div class="set-row">
@@ -2130,13 +2274,24 @@ function renderSettings(): void {
           <button class="btn small primary" type="button" data-action="start-monitor"${S.controlBusy ? ' disabled' : ''}>启动监控</button>
           <button class="btn small" type="button" data-action="stop-monitor"${S.controlBusy ? ' disabled' : ''}>停止监控</button>
         </div>
-        <span class="set-hint">监控由 rw-agent-cli 启停，默认 dry-run 语义不变；停止不会删除已有抓拍。</span>
+        <span class="set-hint">「启动监控」运行真实推送监控（不传 --dry-run，会真实联网推送通知）；如需不推送的演示模式，请用命令行 --dry-run 启动。停止不会删除已有抓拍；修改监控参数需重启监控生效。</span>
       </div>
     </div>
     <div class="set-row"><div class="lab">数据根</div><div class="val">${esc(s.root)}</div></div>
     <div class="set-row"><div class="lab">配置文件</div><div class="val">${esc(s.config_path)}${s.config_loaded ? '' : ''}</div></div>
     ${inputRow('摄像头编号', 'camera_index', 'number', s.camera.index, { narrow: true, hint: '本机摄像头序号，0 通常是第一个' })}
-    ${inputRow('摄像头来源', 'camera_source', 'text', s.camera.source ?? '', { placeholder: '留空 = 使用上面的编号；可填 rtsp:// 或本地视频路径', hint: '网络摄像头地址可能含密码，显示时已脱敏；留空保存会清除自定义来源' })}
+    <div class="set-row">
+      <div class="lab">摄像头来源</div>
+      <div class="ctl">
+        <div class="ctl-inline">
+          <input type="text" data-key="camera_source" value="${esc(s.camera.source ?? '')}" placeholder="${esc('留空 = 使用上面的编号；可填 rtsp:// 或本地视频路径')}" class="">
+          <button class="btn small" type="button" id="camera-source-probe-btn" data-action="probe-camera-source">测试当前来源</button>
+        </div>
+        <span class="set-hint">密码显示为 *** 仅为预览；若需修改地址任何部分，请粘贴完整新地址；原样保存不会覆盖</span>
+        <small class="field-err" data-err-for="camera_source"></small>
+        <span class="set-hint" id="camera-source-probe-msg"></span>
+      </div>
+    </div>
   `;
 
   // ---- 通知（F7-B3：4 张渠道卡片 + 多渠道并行）
@@ -2173,7 +2328,6 @@ function renderSettings(): void {
       </div>
     </div>
     ${checkboxRow('事件推送', 'notify_webhook_events', s.notify.webhook.events, '有事件时推送通知')}
-    ${checkboxRow('每日摘要', 'notify_webhook_digest', s.notify.webhook.digest, '每天汇总一次当天的进出情况')}
     ${notifyTestRow('webhook')}`;
   const wxpusherBody = `<div class="set-row">
       <div class="lab">AppToken</div>
@@ -2186,7 +2340,6 @@ function renderSettings(): void {
     </div>
     ${inputRow('UID', 'notify_wxpusher_uid', 'text', s.notify.wxpusher.uid ?? '', { placeholder: '接收人的 UID（可留空，稍后填写）', hint: '回显已保存的 UID；多个 UID 以英文逗号分隔' })}
     ${checkboxRow('事件推送', 'notify_wxpusher_events', s.notify.wxpusher.events, '有事件时推送通知')}
-    ${checkboxRow('每日摘要', 'notify_wxpusher_digest', s.notify.wxpusher.digest, '每天汇总一次当天的进出情况')}
     ${notifyTestRow('wxpusher')}`;
   const serverchanBody = `<div class="set-row">
       <div class="lab">SendKey</div>
@@ -2198,7 +2351,6 @@ function renderSettings(): void {
       </div>
     </div>
     ${checkboxRow('事件推送', 'notify_serverchan_events', s.notify.serverchan.events, '有事件时推送通知')}
-    ${checkboxRow('每日摘要', 'notify_serverchan_digest', s.notify.serverchan.digest, '每天汇总一次当天的进出情况')}
     ${notifyTestRow('serverchan')}`;
   const notifyRows = `<div class="set-row"><div class="lab">生效渠道</div><div class="val">${esc(chText)}</div></div>
     <div class="channel-list">
@@ -2244,52 +2396,36 @@ function renderSettings(): void {
   `;
 
   // ---- 系统
-  const auto = S.autostart;
-  const autoLabel = S.autostartBusy
-    ? '处理中…'
-    : !auto
-      ? '读取中…'
-      : !auto.ok
-        ? '读取失败'
-        : auto.enabled
-          ? '已开启（点击关闭）'
-          : '已关闭（点击开启）';
-  const autoHint = auto?.error ? `错误：${auto.error}` : auto?.ok ? `当前用户启动项（${auto.key || 'HKCU Run'}）` : auto?.message || '';
   const hb = s.heartbeat;
-  const hbLastRow = hb.last_ping_at
+  // T9：外部心跳未配置（显式关闭）时如实显示「已关闭」，不残留旧上报结果
+  const hbLastRow = !hb.url_set
     ? `<div class="set-row">
+        <div class="lab">外部心跳状态</div>
+        <div class="ctl"><span class="val">已关闭（未配置外部心跳）</span></div>
+      </div>`
+    : hb.last_ping_at
+      ? `<div class="set-row">
         <div class="lab">外部心跳上次上报</div>
         <div class="ctl">
           <span class="val">${hb.last_ping_ok ? '成功' : '失败'} · ${esc(fmtIsoLocal(hb.last_ping_at))}</span>
           ${hb.last_ping_error ? `<small class="field-err">${esc(hb.last_ping_error)}</small>` : ''}
         </div>
       </div>`
-    : '';
-  const watchdogText = auto && auto.ok
-    ? `${auto.watchdog_enabled ? '看门狗：已启用' : '看门狗：未启用'}${auto.watchdog_error ? ` · ${auto.watchdog_error}` : ''}`
-    : '';
+      : '';
+
   const systemRows = `<div class="set-row">
       <div class="lab">外部心跳上报（可选）</div>
       <div class="ctl">
         <span class="val">${hb.url_set ? esc(hb.url_masked) : '未设置'}</span>
         <div class="ctl-inline"><input type="text" data-key="monitor_heartbeat_url" value="" placeholder="${esc(hb.url_set ? hb.url_masked : 'https://hc-ping.com/<uuid>')}" autocomplete="off"></div>
-        <span class="set-hint">URL 可能含 token，只显示掩码；留空或保持掩码不会覆盖已有值。</span>
+        <span class="set-hint">URL 可能含 token，只显示掩码；清空输入框并保存 = 显式关闭外部心跳（同时清除上次上报记录）；保持掩码则不覆盖已有值。修改后需重启监控生效。</span>
         <small class="field-err" data-err-for="monitor_heartbeat_url"></small>
       </div>
     </div>
-    <div class="set-note">本地运行心跳每 1 秒自动刷新，用于界面在线判定（已生效，无需配置）。配置外部 URL 后，guardian 每 N 分钟向该地址发送一次 GET 请求用于外部报活（如 healthchecks.io）；留空关闭。</div>
+    <div class="set-note">本地运行心跳每 1 秒自动刷新，用于界面在线判定（已生效，无需配置）。配置外部 URL 后，guardian 每 N 分钟向该地址发送一次 GET 请求用于外部报活（如 healthchecks.io）；清空 URL 并保存即可显式关闭，间隔参数改动需重启监控生效。</div>
     ${inputRow('心跳间隔（分钟）', 'heartbeat_interval_minutes', 'number', hb.interval_minutes, { narrow: true, hint: '1–1440 分钟' })}
     ${hbLastRow}
-    <div class="set-row">
-      <div class="lab">开机自启与崩溃守护</div>
-      <div class="ctl">
-        <div class="ctl-inline">
-          <button class="btn small${auto?.ok && auto.enabled ? ' primary' : ''}" type="button" data-action="toggle-autostart"${S.autostartBusy ? ' disabled' : ''}>${esc(autoLabel)}</button>
-          <span class="set-hint">${esc(autoHint)}</span>
-        </div>
-        ${watchdogText ? `<span class="set-hint">${esc(watchdogText)}</span>` : ''}
-      </div>
-    </div>
+    ${autostartRowHtml()}
     <div class="set-note">登录后自动启动监控；计划任务每 5 分钟检查 guardian，异常退出自动拉起（用户主动停止除外）。</div>
     <div class="set-row">
       <div class="lab">使用指导</div>
@@ -2352,7 +2488,10 @@ async function saveSettingsGroup(btn: HTMLElement): Promise<void> {
     const secret = SECRET_KEYS.has(key);
     if (secret) {
       const t = raw.trim();
-      if (t === '' || t.includes('***') || t === baselineFor(key, s)) return;
+      if (t.includes('***')) return;
+      // monitor_heartbeat_url 例外：显式清空 = 关闭外部心跳，需要提交空串（T9）
+      if (t === '' && key !== 'monitor_heartbeat_url') return;
+      if (t !== '' && t === baselineFor(key, s)) return;
     } else {
       const base = baselineFor(key, s);
       const trimmed = raw.trim();
@@ -2474,9 +2613,13 @@ async function doTestNotify(send: boolean, channelOverride?: string): Promise<vo
   }
 }
 
+export function resolveAutostartEnabledAfterAction(actionEnabled: boolean, statusOk: boolean, statusEnabled: unknown): boolean {
+  return statusOk && typeof statusEnabled === 'boolean' ? statusEnabled : actionEnabled;
+}
+
 async function doToggleAutostart(): Promise<void> {
   if (S.autostartBusy) return;
-  const cur = !!(S.autostart && S.autostart.ok && S.autostart.enabled);
+  const cur = !!(S.autostart && S.autostart.enabled);
   const target = !cur;
   const ok = await askConfirm(
     target ? '开启开机自启' : '关闭开机自启',
@@ -2487,16 +2630,51 @@ async function doToggleAutostart(): Promise<void> {
   );
   if (!ok) return;
   S.autostartBusy = true;
-  renderSettings();
+  refreshAutostartRow();
   try {
     const res = await invoke<AutostartResult>('set_autostart', { enable: target });
-    S.autostart = res;
-    toast(res.ok ? res.message : `操作失败：${res.error || res.message}`);
+    if (res.ok) {
+      S.autostart = res;
+      toast(res.message || (target ? '开机自启已开启' : '开机自启已关闭'));
+    } else {
+      const msg = res.message || '部分自启设置未生效';
+      const baseToast = `自启设置未完全成功：${res.error && !msg.includes(res.error) ? `${msg}（${res.error}）` : msg}`;
+      // 按真实注册表状态重查一次自启开关；只有 statusOk 时才采信 status.enabled，否则保留本次操作返回
+      let refreshed: AutostartResult | null = null;
+      let statusOk = false;
+      try {
+        const st = await invoke<AutostartResult>('autostart_status');
+        refreshed = st || null;
+        statusOk = !!(st && st.ok);
+      } catch {
+        statusOk = false;
+      }
+      const enabled = resolveAutostartEnabledAfterAction(res.enabled, statusOk, refreshed ? refreshed.enabled : undefined);
+      S.autostart = statusOk && refreshed
+        ? {
+            ...res,
+            enabled,
+            ok: false,
+            key: refreshed.key || res.key,
+            watchdog_enabled: refreshed.watchdog_enabled ?? res.watchdog_enabled,
+          }
+        : { ...res, enabled, ok: false, message: `${msg}（自启状态刷新失败，以本次操作结果为准）` };
+      toast(
+        statusOk
+          ? baseToast
+          : `${baseToast}；自启状态刷新失败，开关以本次操作结果为准（${enabled ? '启动项已开启' : '启动项未开启'}）`,
+      );
+    }
   } catch (e) {
-    toast(`操作失败：${String(e)}`);
+    toast(`自启操作失败：${String(e)}`);
+    try {
+      S.autostart = await invoke<AutostartResult>('autostart_status');
+    } catch {
+      // 保留原状态，仅提示失败
+    }
   } finally {
     S.autostartBusy = false;
-    renderSettings();
+    refreshAutostartRow();
   }
 }
 
@@ -2565,7 +2743,8 @@ async function installUpdateOnce(): Promise<void> {
   try {
     await invoke('install_update');
     stopUpdatePolling();
-    // 后端写 marker → 拉起安装器 → 800ms 后退出进程；界面保持「正在安装并重启…」
+    // 后端写 marker 并拉起安装器后立即返回，不主动退出 UI；覆盖期间由 NSIS 结束本进程并在装完后凭 marker 拉起界面
+    refreshUpdateBlock();
   } catch (e) {
     updateInstallStarted = false;
     S.updateInstalling = false;
@@ -2586,6 +2765,8 @@ async function installUpdateOnce(): Promise<void> {
 async function doCheckUpdate(manual: boolean): Promise<void> {
   if (S.updateChecking) return;
   if (!manual && S.selftest) return;
+  // 后台静默自动检查受 config.yaml update.enabled 控制（默认关闭，不静默联网）；手动按钮不受影响
+  if (!manual && !S.settings?.update_enabled) return;
   S.updateChecking = true;
   S.updateErr = '';
   refreshUpdateBlock();
@@ -2627,7 +2808,7 @@ async function doDownloadUpdate(): Promise<void> {
   if (S.updateProgress?.status === 'downloading' || S.updateInstalling) return;
   const ok = await askConfirm(
     '下载并安装更新',
-    `将下载 v${info.latest_version} 安装包${info.asset_size ? `（${fmtBytes(info.asset_size)}）` : ''}，下载完成后自动静默安装并重启应用；重启后监控会自动恢复。`,
+    `将下载 v${info.latest_version} 安装包${info.asset_size ? `（${fmtBytes(info.asset_size)}）` : ''}，下载校验通过后自动启动安装程序。安装程序已启动后，覆盖安装期间界面与监控会被短暂关闭；安装成功后将自动重新打开界面（若主动停止过监控则保持停止）。`,
     '下载并安装',
   );
   if (!ok) return;
@@ -2652,6 +2833,7 @@ async function doDownloadUpdate(): Promise<void> {
       asset_url: info.asset_url,
       asset_name: info.asset_name,
       version: info.latest_version,
+      expected_sha256: info.sha256 ?? null,
     });
   } catch (e) {
     stopUpdatePolling();
@@ -3052,7 +3234,9 @@ async function wizardProbe(): Promise<void> {
   W.error = '';
   renderWizard();
   try {
-    const res = await invoke<ProbeCameraResult>('probe_camera', { device: W.cameraIndex });
+    const draft = W.cameraSource.trim();
+    const args: Record<string, unknown> = draft ? { device: null, source: draft } : { device: W.cameraIndex, source: null };
+    const res = await invoke<ProbeCameraResult>('probe_camera', args);
     if (res.ok && res.image_path) {
       W.probePath = res.image_path;
       W.probeMsg = res.message || '画面正常';
@@ -3181,7 +3365,9 @@ async function wizardOwnerShot(): Promise<void> {
   W.error = '';
   renderWizard();
   try {
-    const res = await invoke<ProbeCameraResult>('probe_camera', { device: W.cameraIndex });
+    const draft = W.cameraSource.trim();
+    const args: Record<string, unknown> = draft ? { device: null, source: draft } : { device: W.cameraIndex, source: null };
+    const res = await invoke<ProbeCameraResult>('probe_camera', args);
     if (res.ok && res.image_path) {
       W.ownerPath = res.image_path;
       W.ownerMsg = '已抓拍，请点击「用这张照片注册」。';
@@ -3386,6 +3572,78 @@ function hookImgFallbacks(root: ParentNode): void {
 
 let toastTimer: number | undefined;
 let updateAutoTimer: number | undefined;
+type CameraSourceProbeDecision =
+  | { kind: 'ipc'; args: Record<string, unknown> }
+  | { kind: 'block'; message: string };
+
+const CAMERA_SOURCE_MASK_HINT = '地址含掩码 ***，请粘贴完整摄像头地址后再测试';
+
+function cameraSourceProbeRequest(
+  draftRaw: string,
+  savedSource: string | null | undefined,
+  inputIndexRaw: string,
+  savedIndex: number,
+): CameraSourceProbeDecision {
+  const draft = draftRaw.trim();
+  const base = (savedSource ?? '').trim();
+  if (draft !== '' && draft === base) {
+    return { kind: 'ipc', args: { device: null, source: null } };
+  }
+  if (draft !== base && draft.includes('***')) {
+    return { kind: 'block', message: CAMERA_SOURCE_MASK_HINT };
+  }
+  if (draft !== '') {
+    return { kind: 'ipc', args: { device: null, source: draft } };
+  }
+  const rawIdx = inputIndexRaw.trim();
+  const n = rawIdx !== '' ? Number(rawIdx) : NaN;
+  const dev = Number.isFinite(n) && n >= 0 ? Math.floor(n) : savedIndex;
+  return { kind: 'ipc', args: { device: dev, source: null } };
+}
+
+let sourceProbeBusy = false;
+
+async function probeCameraSourceDraft(btn: HTMLElement): Promise<void> {
+  if (sourceProbeBusy) return;
+  const group = btn.closest('.set-group') || document;
+  const srcEl = group.querySelector<HTMLInputElement>('[data-key="camera_source"]');
+  const idxEl = group.querySelector<HTMLInputElement>('[data-key="camera_index"]');
+  const msgEl = document.getElementById('camera-source-probe-msg');
+  const decision = cameraSourceProbeRequest(
+    srcEl?.value || '',
+    S.settings?.camera?.source,
+    idxEl?.value || '',
+    S.settings?.camera.index ?? 0,
+  );
+  if (decision.kind === 'block') {
+    if (msgEl) msgEl.textContent = decision.message;
+    toast(decision.message);
+    return;
+  }
+  const args = decision.args;
+  sourceProbeBusy = true;
+  const btnEl = btn as HTMLButtonElement;
+  btnEl.disabled = true;
+  btnEl.textContent = '测试中…';
+  if (msgEl) msgEl.textContent = '正在按当前来源抓图测试…';
+  try {
+    const res = await invoke<ProbeCameraResult>('probe_camera', args);
+    if (res.ok) {
+      if (msgEl) msgEl.textContent = `画面正常（预览图已生成${res.image_path ? '：' + res.image_path : ''}）`;
+      toast('当前来源测试成功');
+    } else {
+      if (msgEl) msgEl.textContent = `测试失败：${res.error || res.message || '未知原因'}`;
+      toast('当前来源测试失败');
+    }
+  } catch (e) {
+    if (msgEl) msgEl.textContent = `测试失败：${String(e)}`;
+  } finally {
+    sourceProbeBusy = false;
+    btnEl.disabled = false;
+    btnEl.textContent = '测试当前来源';
+  }
+}
+
 function toast(msg: string): void {
   const t = $('toast');
   t.textContent = msg;
@@ -3504,7 +3762,7 @@ const PD = {
 };
 
 function kindCategoryFor(kind: string): string {
-  if (kind === 'owner' || kind === 'known' || kind === 'stranger') return kind;
+  if (['owner', 'family', 'guest', 'known', 'stranger', 'ignored', 'blocked'].includes(kind)) return kind;
   return kind || 'stranger';
 }
 
@@ -3514,6 +3772,8 @@ function kindChipInfo(kind: string): { cls: string; text: string } {
 
 function voiceKindLabel(d: PersonDetailDto): string {
   if (d.kindCategory === 'owner') return '本人';
+  if (d.kindCategory === 'family') return '家人';
+  if (d.kindCategory === 'guest') return '访客';
   if (d.kindCategory === 'known') return '熟人';
   if (d.kindCategory === 'stranger') return '陌生人';
   return kindChipInfo(d.kind).text;
@@ -3565,6 +3825,8 @@ function closePersonDetail(): void {
 
 function renderPersonDetail(d: PersonDetailDto, opts?: { refreshInputs?: boolean }): void {
   const refreshInputs = opts?.refreshInputs !== false;
+  const isSilentKind = d.kindCategory === 'ignored' || d.kindCategory === 'blocked';
+  if (isSilentKind) PD.voiceRule = null;
   PD.detail = d;
   const chip = kindChipInfo(d.kind);
   $('pd-display-name').textContent = d.name;
@@ -3589,6 +3851,8 @@ function renderPersonDetail(d: PersonDetailDto, opts?: { refreshInputs?: boolean
   if (refreshInputs) nameInput.value = d.rawName || '';
 
   ($('pd-name-edit') as HTMLElement).style.display = hasCluster ? '' : 'none';
+  ($('pd-name-save') as HTMLButtonElement).textContent =
+    d.kindCategory === 'stranger' && !(d.rawName || '').trim() ? '标记身份' : '保存名称';
   const lockEl = $('pd-avatar-lock') as HTMLInputElement;
   const lockLabel = lockEl.closest('label');
   if (lockLabel) lockLabel.style.display = hasCluster ? '' : 'none';
@@ -3652,7 +3916,15 @@ function renderPersonDetail(d: PersonDetailDto, opts?: { refreshInputs?: boolean
     });
   }
 
-  if (refreshInputs && PD.voiceRule) applyVoiceRuleView(PD.voiceRule, true);
+  ($('pd-voice-edit-wrap') as HTMLElement).style.display = isSilentKind ? 'none' : '';
+  const roEl = $('pd-voice-readonly');
+  roEl.hidden = !isSilentKind;
+  if (isSilentKind) {
+    roEl.innerHTML = `<div class="card muted" style="padding:10px">已忽略/已拉黑人物默认静默处理，可点击「恢复为待辨认」或「修改身份」</div>
+      <div class="btn-row pd-btn-row"><button class="btn small" type="button" data-action="restore-person" data-person-id="${d.personId}">恢复为待辨认</button><button class="btn ghost small" type="button" data-action="open-mark" data-person-id="${d.personId}">修改身份</button></div>`;
+  } else if (refreshInputs && PD.voiceRule) {
+    applyVoiceRuleView(PD.voiceRule, true);
+  }
 
   const mergeOpts = mergeTargetOptions(
     (S.people?.people ?? []).map((p) => ({
@@ -3661,6 +3933,7 @@ function renderPersonDetail(d: PersonDetailDto, opts?: { refreshInputs?: boolean
       rawName: p.name,
       name: p.name || '',
       kindLabel: kindChipInfo(p.kind).text,
+      kind: p.kind,
       hits: p.hits,
     })),
     d.personId,
@@ -3673,7 +3946,7 @@ function renderPersonDetail(d: PersonDetailDto, opts?: { refreshInputs?: boolean
   mergeSubmit.disabled = mergeOpts.length === 0;
   $('pd-merge-hint').textContent = mergeOpts.length
     ? '将当前人物的照片特征与识别模板合并进所选目标，源人物卡片将被移除（仅可选已命名人物）。'
-    : '可合并目标需为已命名人物（请先对目标人物标记身份）';
+    : '可合并目标需为已命名身份（本人/家人/访客/熟人，且未处于已忽略/已拉黑状态）';
 
   const p = findPerson(d.personId);
   const more: string[] = [];
@@ -3681,6 +3954,11 @@ function renderPersonDetail(d: PersonDetailDto, opts?: { refreshInputs?: boolean
     more.push(`<button class="btn primary small" type="button" data-action="open-mark" data-person-id="${d.personId}">标记/修改身份</button>`);
     more.push(`<button class="btn ghost small" type="button" data-action="ignore-person" data-person-id="${d.personId}">忽略</button>`);
     more.push(`<button class="btn ghost small" type="button" data-action="block-person" data-person-id="${d.personId}">拉黑</button>`);
+  } else if (d.kindCategory === 'ignored' || d.kindCategory === 'blocked') {
+    more.push(`<button class="btn small" type="button" data-action="restore-person" data-person-id="${d.personId}">恢复为待辨认</button>`);
+    more.push(`<button class="btn ghost small" type="button" data-action="open-mark" data-person-id="${d.personId}">修改身份</button>`);
+  } else if (d.kind === 'family' || d.kind === 'guest') {
+    more.push(`<button class="btn small" type="button" data-action="open-mark" data-person-id="${d.personId}">修改身份</button>`);
   } else {
     more.push(`<button class="btn small" type="button" data-action="open-mark" data-person-id="${d.personId}">增强特征 / 修改身份</button>`);
   }
@@ -3712,17 +3990,23 @@ async function openPersonDetail(personId: number, clusterId: number): Promise<vo
   try {
     const p = findPerson(personId);
     const raw = p?.name?.trim() || '';
+    const preKindCat = kindCategoryFor(p?.kind || 'stranger');
+    const skipVoicePre = preKindCat === 'ignored' || preKindCat === 'blocked';
     const preSelector: VoiceSelector = raw
-      ? { name: raw, kind: kindCategoryFor(p?.kind || 'stranger'), clusterId: null }
-      : { name: null, kind: kindCategoryFor(p?.kind || 'stranger'), clusterId };
+      ? { name: raw, kind: preKindCat, clusterId: null }
+      : { name: null, kind: preKindCat, clusterId };
     const [d, initialView] = await Promise.all([
       invoke<PersonDetailDto>('get_person_detail', { personId, clusterId }),
-      invoke<PersonVoiceRuleView>('get_person_voice_rule', preSelector),
+      skipVoicePre
+        ? Promise.resolve(null)
+        : invoke<PersonVoiceRuleView>('get_person_voice_rule', preSelector),
     ]);
     if (seq !== PD.requestSeq || PD.currentPersonKey !== key || $('person-drawer').hidden) return;
+    const dSkipVoice = d.kindCategory === 'ignored' || d.kindCategory === 'blocked';
     const selector = personVoiceSelector(d);
-    const view =
-      JSON.stringify(selector) === JSON.stringify(preSelector)
+    const view: PersonVoiceRuleView | null = dSkipVoice
+      ? null
+      : (!skipVoicePre && initialView && JSON.stringify(selector) === JSON.stringify(preSelector))
         ? initialView
         : await invoke<PersonVoiceRuleView>('get_person_voice_rule', selector);
     if (seq !== PD.requestSeq || PD.currentPersonKey !== key || $('person-drawer').hidden) return;
@@ -3861,6 +4145,20 @@ async function savePersonName(): Promise<void> {
   const seq = PD.requestSeq;
   if (!d || !key) return;
   const newName = ($('pd-name-input') as HTMLInputElement).value.trim();
+  if (d.kindCategory === 'stranger' && !(d.rawName || '').trim()) {
+    if (!newName) {
+      toast('请先输入称呼');
+      return;
+    }
+    const p = findPerson(d.personId);
+    if (p) {
+      closePersonDetail();
+      openMarkModal(p, newName);
+      return;
+    }
+    toast('请先输入称呼后再标记身份');
+    return;
+  }
   if (!newName) {
     toast('请填写称呼');
     return;
@@ -3955,7 +4253,7 @@ async function mergeCurrentPerson(): Promise<void> {
   const targetOpt = mergeTargetOptions(
     (S.people?.people ?? []).map((p) => ({
       personId: p.person_id, clusterId: p.cluster_id, rawName: p.name, name: p.name || '',
-      kindLabel: kindChipInfo(p.kind).text, hits: p.hits,
+      kindLabel: kindChipInfo(p.kind).text, kind: p.kind, hits: p.hits,
     })),
     d.personId,
   ).find((o) => o.key === targetKey);
@@ -4023,22 +4321,20 @@ async function openEventFromPhotoPreview(): Promise<void> {
   const sample = PD.detail?.samples[PD.previewIndex];
   if (!sample || sample.eventId == null) return;
   const eventId = sample.eventId;
-  closePersonPhotoPreview();
-  closePersonDetail();
-  switchView('events');
-  let row = S.events.find((e) => e.id === eventId);
-  if (!row) {
-    try {
-      const rows = await invoke<EventRow[]>('list_events', { limit: 1000, offset: 0 });
-      row = rows.find((e) => e.id === eventId);
-    } catch {
-      row = undefined;
-    }
-  }
-  if (!row) {
-    toast('该事件可能已被分页过滤，请在事件列表中查看');
+  // T9：按精确 id 直查事件；查询成功前不关抽屉、不切页，失败给出明确错误并保留抽屉
+  let row: EventRow | undefined;
+  try {
+    row = (await invoke<EventRow | null>('get_event_by_id', { id: eventId })) ?? undefined;
+  } catch (e) {
+    toast(`查询事件失败：${String(e)}`);
     return;
   }
+  if (!row) {
+    toast('未找到对应事件，可能已被清理');
+    return;
+  }
+  closePersonPhotoPreview();
+  closePersonDetail();
   if (row.snapshot_path || row.video_path || sample.facePath) {
     openMedia({
       jpg: row.snapshot_path || sample.facePath || '',
@@ -4058,6 +4354,7 @@ async function runPersonDrawerSelftest(out: Record<string, boolean>, errors: str
   out.person_card_click_drawer_ok = false;
   out.person_drawer_render_ok = false;
   out.person_drawer_draft_preserved_ok = false;
+  out.person_drawer_ignored_blocked_ok = false;
   const origView = S.view;
   const origFilter = S.peopleFilter;
   try {
@@ -4168,30 +4465,81 @@ async function runPersonDrawerSelftest(out: Record<string, boolean>, errors: str
           cdEl.value = '123';
           enEl.checked = !savedInputs.en;
           nameEl.value = '姓名草稿哨兵';
-          const probeDetail: PersonDetailDto = {
-            ...detailBefore,
-            avatarLocked: !detailBefore.avatarLocked,
-            samples: detailBefore.samples.map((s, i) => ({ ...s, isBestFace: i === 0 ? !s.isBestFace : s.isBestFace })),
-          };
-          renderDetailAfterAvatarRefresh(probeDetail);
-          const lockUpdated = lockEl.checked === Boolean(probeDetail.avatarLocked);
+          // T9：真实 set_person_avatar IPC（fixture 副本）往返后还原，后端坏了这项必须红
+          const targetSample = detailBefore.samples.find((s) => !s.isBestFace) || detailBefore.samples[0];
+          let avatarDetail: PersonDetailDto | null = null;
+          try {
+            if (!targetSample) throw new Error('无样本可设头像（fixture 需含样本照片）');
+            // safe_media 返回绝对路径；IPC 按库内存储路径（root 相对）匹配样本，需转回相对
+            const rootPrefix = ((S.settings?.root || '').replace(/\/+$/, '') + '/').toLowerCase();
+            const toRootRelative = (q: string): string => {
+              const norm = q.replace(/\\/g, '/');
+              return norm.toLowerCase().startsWith(rootPrefix) ? norm.slice(rootPrefix.length) : norm;
+            };
+            avatarDetail = await invoke<PersonDetailDto>('set_person_avatar', {
+              personId: detailBefore.personId,
+              clusterId: detailBefore.clusterId,
+              facePath: toRootRelative(targetSample.facePath),
+              lock: true,
+            });
+            renderDetailAfterAvatarRefresh(avatarDetail);
+            const origBest = detailBefore.samples.find((s) => s.isBestFace) || detailBefore.samples[0];
+            if (origBest) {
+              await invoke<PersonDetailDto>('set_person_avatar', {
+                personId: detailBefore.personId,
+                clusterId: detailBefore.clusterId,
+                facePath: toRootRelative(origBest.facePath),
+                lock: detailBefore.avatarLocked,
+              });
+            }
+          } catch (e) {
+            errors.push(`B2 真实设头像 IPC 自检异常：${String(e)}`);
+          }
+          const lockUpdated = lockEl.checked === Boolean(avatarDetail ? avatarDetail.avatarLocked : detailBefore.avatarLocked);
           const badgeCount = Array.from($('pd-sample-grid').querySelectorAll('.pd-sample-card .chip')).filter((el) => el.textContent === '当前头像').length;
-          const badgesUpdated = badgeCount === probeDetail.samples.filter((s) => s.isBestFace).length;
+          const badgesUpdated = badgeCount === (avatarDetail ? avatarDetail.samples.filter((s) => s.isBestFace).length : detailBefore.samples.filter((s) => s.isBestFace).length);
           const avatarDraftOk =
             textEl.value === sentinel &&
             cdEl.value === '123' &&
             enEl.checked === !savedInputs.en &&
             nameEl.value === '姓名草稿哨兵' &&
+            avatarDetail != null &&
             lockUpdated &&
             badgesUpdated;
 
-          // 模拟保存名称成功后的详情刷新路径（不 invoke rename_person，避免改 fixture）
+          // T9：真实 rename_person IPC（fixture 副本）往返再还原，并断言模板/名字一致性（T5 模板归属）
           textEl.value = sentinel;
           nameEl.value = '改名前草稿';
           const renameName = '自检改名哨兵名';
-          const renameOk = await refreshDetailAfterRename(detailBefore.personId, detailBefore.clusterId, renameName, PD.requestSeq);
+          let renameIpcOk = false;
+          let templateConsistent = false;
+          let renameRestored = false;
+          if (!detailBefore.rawName || !detailBefore.rawName.trim()) {
+            errors.push('B2 真实改名自检：people[0] 无名字，fixture 不符合预期');
+          } else {
+            try {
+              const tplBefore = PD.detail?.templateCount ?? 0;
+              const rn = await invoke<{ updatedTemplates: number; updatedEvents: number }>('rename_person', {
+                personId: detailBefore.personId,
+                newName: renameName,
+              });
+              const refreshed = await refreshDetailAfterRename(detailBefore.personId, detailBefore.clusterId, renameName, PD.requestSeq);
+              renameIpcOk = refreshed && PD.detail?.rawName === renameName;
+              templateConsistent = (PD.detail?.templateCount ?? -1) === tplBefore && rn.updatedTemplates === tplBefore;
+              const back = await invoke<{ updatedTemplates: number }>('rename_person', {
+                personId: detailBefore.personId,
+                newName: detailBefore.rawName,
+              });
+              const reDetail = await invoke<PersonDetailDto>('get_person_detail', { personId: detailBefore.personId, clusterId: detailBefore.clusterId });
+              renameRestored = reDetail.rawName === detailBefore.rawName && back.updatedTemplates === rn.updatedTemplates;
+            } catch (e) {
+              errors.push(`B2 真实改名 IPC 自检异常：${String(e)}`);
+            }
+          }
           const renameDraftOk =
-            renameOk &&
+            renameIpcOk &&
+            templateConsistent &&
+            renameRestored &&
             textEl.value === sentinel &&
             cdEl.value === '123' &&
             enEl.checked === !savedInputs.en &&
@@ -4208,6 +4556,47 @@ async function runPersonDrawerSelftest(out: Record<string, boolean>, errors: str
         }
       }
       if (!out.person_drawer_draft_preserved_ok) errors.push('B2 抽屉头像刷新或改名后刷新保留未保存草稿自检未通过');
+
+      // T9：ignored/blocked 人物抽屉打开与关键信息断言（此前自检只挑 people[0]＝本人）
+      try {
+        let ibOk = true;
+        for (const want of [
+          { kind: 'ignored', chip: '已忽略' },
+          { kind: 'blocked', chip: '已拉黑' },
+        ] as const) {
+          const cardEl = document.querySelector<HTMLElement>(`[data-person-card][data-kind="${want.kind}"]`);
+          if (!cardEl) {
+            ibOk = false;
+            errors.push(`B2 自检：缺少 ${want.kind} 人物卡片（fixture 需含 ${want.kind} 人物）`);
+            continue;
+          }
+          const pid2 = Number(cardEl.dataset.personId || '0');
+          const cid2 = Number(cardEl.dataset.clusterId || '0');
+          const expDetail = await invoke<PersonDetailDto>('get_person_detail', { personId: pid2, clusterId: cid2 });
+          cardEl.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+          const start2 = Date.now();
+          let opened2 = false;
+          while (Date.now() - start2 < 4000) {
+            opened2 = Boolean(!$('person-drawer').hidden && PD.detail && PD.detail.personId === pid2 && PD.detail.clusterId === cid2);
+            if (opened2) break;
+            await new Promise((r) => window.setTimeout(r, 100));
+          }
+          const drawerText = $('person-drawer').textContent || '';
+          const chipOk = drawerText.includes(want.chip);
+          const kindOk = PD.detail?.kind === want.kind && expDetail.kind === want.kind;
+          if (!(opened2 && chipOk && kindOk)) {
+            ibOk = false;
+            errors.push(`B2 自检：${want.kind} 抽屉断言未通过（opened=${opened2} chip=${chipOk} kind=${kindOk}）`);
+          }
+          closePersonDetail();
+          await new Promise((r) => window.setTimeout(r, 50));
+        }
+        out.person_drawer_ignored_blocked_ok = ibOk;
+      } catch (e) {
+        out.person_drawer_ignored_blocked_ok = false;
+        errors.push(`B2 ignored/blocked 抽屉自检异常：${String(e)}`);
+      }
+      if (!out.person_drawer_ignored_blocked_ok) errors.push('B2 自检未通过：person_drawer_ignored_blocked_ok');
 
       closePersonDetail();
       const closed = $('person-drawer').hidden === true;
@@ -4272,49 +4661,66 @@ function switchView(view: ViewName): void {
 // ---------------------------------------------------------------- data loading
 
 async function refreshEventsList(): Promise<void> {
-  if (S.eventsLoading) return;
+  // T9：允许带新条件重新发起；旧在途响应按请求序号丢弃，不再覆盖新条件结果
+  const seq = ++S.eventsReqSeq;
+  const limit = Math.min(PAGE, EVENTS_HARD_CAP);
   S.eventsLoading = true;
   renderEvents();
   try {
-    const rows = await invoke<EventRow[]>('list_events', { limit: PAGE, offset: 0, filter: buildBackendEventFilter(S.eventFilter) });
+    const rows = await invoke<EventRow[]>('list_events', { limit, offset: 0, filter: buildBackendEventFilter(S.eventFilter) });
+    if (!shouldApplyEventsResponse(seq, S.eventsReqSeq)) return;
     S.events = rows;
-    S.eventsDone = rows.length < PAGE;
+    S.selectedEventIds = intersectSelected(S.selectedEventIds, rows.map((e) => e.id));
+    S.eventsDone = rows.length < limit;
     S.eventsErr = '';
   } catch (e) {
+    if (!shouldApplyEventsResponse(seq, S.eventsReqSeq)) return;
     S.eventsErr = String(e);
   } finally {
-    S.eventsLoading = false;
-    renderEvents();
-    renderOverview();
-    hookImgFallbacks($('view-overview'));
+    if (shouldApplyEventsResponse(seq, S.eventsReqSeq)) {
+      S.eventsLoading = false;
+      renderEvents();
+      renderOverview();
+      hookImgFallbacks($('view-overview'));
+    }
   }
 }
 
 async function loadMoreEvents(): Promise<void> {
   if (S.eventsLoading || S.eventsDone) return;
+  const seq = ++S.eventsReqSeq;
+  // T9：limit 受 1000 硬顶约束；eventsDone 判定基于本次请求 limit，避免 1000 顶时误报「已加载全部」
+  const limit = Math.min(S.events.length + PAGE, EVENTS_HARD_CAP);
   S.eventsLoading = true;
   renderEvents();
   try {
-    const rows = await invoke<EventRow[]>('list_events', { limit: PAGE, offset: S.events.length, filter: buildBackendEventFilter(S.eventFilter) });
-    S.events = S.events.concat(rows);
-    S.eventsDone = rows.length < PAGE;
+    const rows = await invoke<EventRow[]>('list_events', { limit, offset: 0, filter: buildBackendEventFilter(S.eventFilter) });
+    if (!shouldApplyEventsResponse(seq, S.eventsReqSeq)) return;
+    S.events = rows;
+    S.selectedEventIds = intersectSelected(S.selectedEventIds, rows.map((e) => e.id));
+    S.eventsDone = rows.length < limit;
     S.eventsErr = '';
   } catch (e) {
+    if (!shouldApplyEventsResponse(seq, S.eventsReqSeq)) return;
     S.eventsErr = String(e);
   } finally {
-    S.eventsLoading = false;
-    renderEvents();
+    if (shouldApplyEventsResponse(seq, S.eventsReqSeq)) {
+      S.eventsLoading = false;
+      renderEvents();
+    }
   }
 }
 
 async function refreshData(): Promise<void> {
-  const evLimit = Math.max(PAGE, S.events.length);
-  const [stR, evR, capR, visR, pplR] = await Promise.allSettled([
+  const seq = ++S.eventsReqSeq;
+  const evLimit = Math.min(Math.max(PAGE, S.events.length), EVENTS_HARD_CAP);
+  const [stR, evR, capR, visR, pplR, recR] = await Promise.allSettled([
     invoke<StatusPayload>('get_status'),
     invoke<EventRow[]>('list_events', { limit: evLimit, offset: 0, filter: buildBackendEventFilter(S.eventFilter) }),
     invoke<CaptureDay[]>('list_captures', { limit: CAPTURE_LIMIT }),
     invoke<VisionSummary>('get_vision_summary'),
     invoke<PeoplePayload>('list_people'),
+    invoke<EventRow[]>('list_events', { limit: 20, offset: 0 }),
   ]);
   if (stR.status === 'fulfilled') {
     S.status = stR.value;
@@ -4323,11 +4729,17 @@ async function refreshData(): Promise<void> {
     S.statusErr = String(stR.reason);
   }
   if (evR.status === 'fulfilled') {
-    S.events = evR.value;
-    S.eventsDone = evR.value.length < evLimit;
-    S.eventsErr = '';
-  } else {
+    if (shouldApplyEventsResponse(seq, S.eventsReqSeq)) {
+      S.events = evR.value;
+      S.selectedEventIds = intersectSelected(S.selectedEventIds, evR.value.map((e) => e.id));
+      S.eventsDone = evR.value.length < evLimit;
+      S.eventsErr = '';
+    }
+  } else if (shouldApplyEventsResponse(seq, S.eventsReqSeq)) {
     S.eventsErr = String(evR.reason);
+  }
+  if (recR.status === 'fulfilled') {
+    S.recentEvents = recR.value;
   }
   if (capR.status === 'fulfilled') {
     S.captures = capR.value;
@@ -4510,6 +4922,7 @@ async function sendReady(ok: boolean): Promise<void> {
     ok: finalOk,
     title: document.title,
     page: S.view,
+    env_warnings: S.envWarnings,
     data: {
       status_online: !!(S.status && S.status.online),
       events_count: S.events.length,
@@ -4562,6 +4975,7 @@ async function initialLoad(): Promise<void> {
   }
   if (evR.status === 'fulfilled') {
     S.events = evR.value;
+    S.recentEvents = evR.value.slice(0, 20);
     S.eventsDone = evR.value.length < PAGE;
     S.eventsErr = '';
   } else {
@@ -4611,8 +5025,10 @@ async function initialLoad(): Promise<void> {
   }
   if (autoR.status === 'fulfilled') {
     S.autostart = autoR.value;
+    if (!autoR.value.ok) S.envWarnings.push(`autostart_status 环境告警：${autoR.value.error || autoR.value.message || '未知原因'}`);
   } else {
     S.autostart = { ok: false, enabled: false, message: '读取开机自启失败', error: String(autoR.reason) };
+    S.envWarnings.push(`autostart_status 环境告警：${String(autoR.reason)}`);
   }
   await loadStorageStats();
   S.initErrors = errors;
@@ -4744,7 +5160,7 @@ function initEvents(): void {
     const action = actEl.dataset.action || '';
     if (
       actEl.closest('#person-drawer') &&
-      (action === 'open-mark' || action === 'ignore-person' || action === 'block-person' || action === 'split-person')
+      (action === 'open-mark' || action === 'ignore-person' || action === 'block-person' || action === 'restore-person')
     ) {
       closePersonDetail();
     }
@@ -4799,7 +5215,20 @@ function initEvents(): void {
       if (p) openMarkModal(p);
     } else if (action === 'ignore-person' || action === 'block-person') {
       const p = findPerson(Number(actEl.dataset.personId || '0'));
-      if (p) void doPersonAction(p, action === 'ignore-person' ? 'ignore' : 'block');
+      if (!p) return;
+      const isIgnore = action === 'ignore-person';
+      const label = isIgnore ? '忽略' : '拉黑';
+      // T9：抽屉与卡片的忽略/拉黑统一二次确认
+      void askConfirm(
+        `${label}人物`,
+        `将把「${p.name || '未标记人物'}」设为${isIgnore ? '已忽略' : '已拉黑'}${isIgnore ? '（不再提醒，也不参与识别）' : '（识别到会持续提醒）'}，之后可在「全部」列表恢复为待辨认。确定继续吗？`,
+        `确认${label}`,
+      ).then((ok) => {
+        if (ok) void doPersonAction(p, isIgnore ? 'ignore' : 'block');
+      });
+    } else if (action === 'restore-person') {
+      const p = findPerson(Number(actEl.dataset.personId || '0'));
+      if (p) void doPersonAction(p, 'restore');
     } else if (action === 'split-person') {
       const p = findPerson(Number(actEl.dataset.personId || '0'));
       const embId = Number(actEl.dataset.embeddingId || '0');
@@ -4824,6 +5253,8 @@ function initEvents(): void {
       void doTestNotify(false);
     } else if (action === 'test-notify-channel') {
       void doTestNotify(false, actEl.dataset.channel || 'wecom_bot');
+    } else if (action === 'probe-camera-source') {
+      void probeCameraSourceDraft(actEl);
     } else if (action === 'toggle-notify-card') {
       // 渠道卡片展开/收起；点击卡片头的开关本身不触发展开
       if (target.closest('.ch-toggle')) return;

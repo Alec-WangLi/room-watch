@@ -104,7 +104,7 @@ fn insert_event(st: &AppState, person_id: i64, cluster_id: i64, name: &str, snap
 }
 
 fn tpl(name: &str, kind: &str, dim: usize, variant: &str) -> TemplateEntry {
-    TemplateEntry { name: name.into(), kind: kind.into(), variant: variant.into(), emb: emb(dim).0.to_vec() }
+    TemplateEntry { name: name.into(), kind: kind.into(), variant: variant.into(), emb: emb(dim).0.to_vec(), cluster_id: None, person_id: None, embedding_id: None }
 }
 
 #[test]
@@ -353,10 +353,24 @@ fn merge_updates_vision_templates_events_and_voice_rules() {
 #[test]
 fn merge_voice_rules_pure_inherits_when_target_missing() {
     let raw: Vec<serde_yaml::Value> = serde_yaml::from_str("- name: 源名\n  kind: known\n  text: 源文案\n").unwrap();
-    let out = migrate_rules_for_merge(&raw, "源名", "目标");
+    let out = migrate_rules_for_merge(&raw, "源名", "目标", "known");
     assert_eq!(out.len(), 1);
     assert_eq!(out[0].get("name").and_then(|v| v.as_str()), Some("目标"));
     assert_eq!(out[0].get("text").and_then(|v| v.as_str()), Some("源文案"));
+    assert_eq!(out[0].get("kind").and_then(|v| v.as_str()), Some("known"));
+
+    // kind 参与去重：目标已有 known 同名规则时，guest 源规则以 family 目标 kind 迁移（key=family）不应被 known 误去重；family 目标已有 family 时才去重
+    let raw_mix: Vec<serde_yaml::Value> = serde_yaml::from_str(
+        "- name: 目标\n  kind: known\n  text: 目标熟人规则\n- name: 源名\n  kind: guest\n  text: 源访客规则\n- name: 源名\n  kind: guest\n  text: 源访客重复规则\n",
+    )
+    .unwrap();
+    let out_fam = migrate_rules_for_merge(&raw_mix, "源名", "目标", "family");
+    assert_eq!(out_fam.len(), 2, "目标只有 known 规则，family kind 迁移规则不被误去重，源内重复 family 被去重: {out_fam:?}");
+    assert_eq!(out_fam[1].get("kind").and_then(|v| v.as_str()), Some("family"));
+    assert_eq!(out_fam[1].get("text").and_then(|v| v.as_str()), Some("源访客规则"));
+    let out_known = migrate_rules_for_merge(&raw_mix, "源名", "目标", "known");
+    assert_eq!(out_known.len(), 1, "目标已有 known 规则时，迁移到 known 的源规则按 kind key 去重");
+
 }
 
 #[test]

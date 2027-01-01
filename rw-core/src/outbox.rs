@@ -294,6 +294,24 @@ impl Outbox {
         })
     }
 
+    /// 主动跳过未发送的 pending 项：原子标记为 `expired` 终态（不增加 attempts，不改 delivered_ms）。
+    /// 非 pending 或不存在时返回 Err。
+    pub fn mark_skipped(&self, id: i64, now_ms: i64, reason: &str) -> Result<OutboxStatus, String> {
+        self.db.with_tx(|tx| {
+            let err_trunc: String = reason.chars().take(ERR_TRUNCATE).collect();
+            let n = tx
+                .execute(
+                    "UPDATE outbox SET status='expired', next_attempt_at=?2, last_error=?3 WHERE id=?1 AND status='pending'",
+                    params![id, now_ms, err_trunc],
+                )
+                .map_err(e2s)?;
+            if n == 0 {
+                return Err(format!("outbox item {id} 不存在或不是 pending，无法跳过"));
+            }
+            Ok(OutboxStatus::Expired)
+        })
+    }
+
     /// 记录一次失败：
     /// - `permanent=true` 或重试耗尽/不可重试 → `failed_permanent`（终态，不再出现在 due）
     /// - 否则 attempts+1，`next_attempt_at = now + backoff(attempts)`
@@ -307,7 +325,9 @@ impl Outbox {
                 Some(a) => a,
                 None => return Err(format!("outbox item {id} 不存在")),
             };
-            let err_trunc: String = error.chars().take(ERR_TRUNCATE).collect();
+            let redacted_err = crate::redact::redact_text_urls(error);
+            let err_trunc: String = redacted_err.chars().take(ERR_TRUNCATE).collect();
+            let err_trunc = crate::redact::redact_text_urls(&err_trunc);
             let next_attempts = attempts + 1;
             if permanent {
                 tx.execute(
@@ -476,6 +496,29 @@ mod tests {
     }
 
     #[test]
+    fn t3s_mark_fail_redacts_secrets_in_db_last_error() {
+        let dir = std::env::temp_dir().join(format!("rw_t3s_outbox_{}_{}", std::process::id(), crate::now_ms()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("outbox.db");
+        let ob = Outbox::open(&db_path, &OutboxConfig::default()).unwrap();
+        let id = ob.enqueue("webhook", None, "{}", 1_000).unwrap().unwrap();
+        let err = "error sending request for url (https://hook.example.com/cb?token=supersecret) rtsp://u:DbPass99@h/x";
+        ob.mark_fail(id, false, 2_000, err).unwrap();
+        drop(ob);
+        let reopened = Outbox::open(&db_path, &OutboxConfig::default()).unwrap();
+        let item = reopened.get(id).unwrap().unwrap();
+        let raw_db: String = reopened.db().with_conn(|c| {
+            c.query_row("SELECT last_error FROM outbox WHERE id=?1", rusqlite::params![id], |r| r.get(0)).map_err(|e| e.to_string())
+        }).unwrap();
+        assert!(!item.last_error.contains("supersecret") && !item.last_error.contains("DbPass99"), "{}", item.last_error);
+        assert!(!raw_db.contains("supersecret") && !raw_db.contains("DbPass99"), "{raw_db}");
+        assert!(raw_db.contains("token=***") && raw_db.contains("u:***@"), "{raw_db}");
+        drop(reopened);
+        let _ = std::fs::remove_file(&db_path);
+        let _ = std::fs::remove_dir(&dir);
+    }
+
+    #[test]
     fn capacity_limit_evicts_oldest_pending() {
         let s = settings(2);
         let ob = Outbox::open_in_memory_with_settings(s).unwrap();
@@ -510,5 +553,27 @@ mod tests {
         assert_eq!(due.last().unwrap().id, x);
         assert_eq!(due[1].id, y);
         assert_eq!(ob.due(500, 2).unwrap().len(), 2, "limit 生效");
+    }
+
+    #[test]
+    fn mark_skipped_expires_only_pending_without_attempts_change() {
+        let ob = Outbox::open_in_memory_with_settings(settings(10)).unwrap();
+        let id = ob.enqueue("wecom_bot", None, "{\"a\":1}", 1_000).unwrap().unwrap();
+        let st = ob.mark_skipped(id, 2_000, "channel disabled or events=false: skip").unwrap();
+        assert_eq!(st, OutboxStatus::Expired);
+        let item = ob.get(id).unwrap().unwrap();
+        assert_eq!(item.status, OutboxStatus::Expired);
+        assert_eq!(item.attempts, 0, "跳过未发送不增加 attempts");
+        assert_eq!(item.next_attempt_at, 2_000);
+        assert!(item.last_error.contains("events=false"));
+        assert!(ob.due(999_999, 10).unwrap().is_empty());
+        assert!(ob.mark_skipped(id, 3_000, "again").is_err(), "非 pending 返回 Err");
+        assert!(!ob.get(id).unwrap().unwrap().last_error.contains("again"));
+
+        let id2 = ob.enqueue("wecom_bot", None, "{\"a\":2}", 4_000).unwrap().unwrap();
+        ob.mark_ok(id2, 4_500).unwrap();
+        assert!(ob.mark_skipped(id2, 5_000, "nope").is_err());
+        assert_eq!(ob.get(id2).unwrap().unwrap().status, OutboxStatus::Delivered, "不覆盖 delivered");
+        assert!(ob.mark_skipped(999_999, 5_000, "missing").is_err());
     }
 }

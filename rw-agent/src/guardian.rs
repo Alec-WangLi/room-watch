@@ -57,6 +57,15 @@ pub fn next_consecutive_failures(prev: u32, uptime_seconds: f64, healthy_seconds
     }
 }
 
+
+/// 纯函数：guardian 优雅退出时是否允许覆写 desired=false。
+/// 停止标志（paused / stop.request）仍在 ⇒ 本次退出确由停止流程触发，允许覆写（正常 stop 流程标志必然仍在）；
+/// 标志已被清（如 stop 后用户立刻 start：新 start 已清理陈旧标志并写 desired=true）⇒ 绝不覆写，
+/// 防止旧 guardian 收尾把新 start 写入的 desired=true 抹掉（停启竞态收窄）。
+pub fn guardian_should_overwrite_desired_on_graceful_exit(paused: bool, stop_requested_flag: bool) -> bool {
+    paused || stop_requested_flag
+}
+
 pub const MIN_STALE_THRESHOLD_SECONDS: u64 = 60;
 pub const STALL_CONFIRM_INTERVAL_MS: i64 = 5_000;
 
@@ -266,9 +275,13 @@ pub fn run_guard(opts: &GuardOptions) -> ExitOutcome {
     let _pid_guard = GuardianPidFile { root: root.clone(), pid: my_pid };
 
     let outcome = run_guard_loop(opts, &logger);
-    // guardian 正常 Stop（paused / stop_requested / graceful+0）→ desired=false；
+    // guardian 正常 Stop（paused / stop_requested / graceful+0）→ desired=false（仅当停止标志仍在）；
     // 异常退出（如 spawn_error）保留 desired=true，交给看门狗/下次 start 处理。
-    if outcome.code == 0 && outcome.reason == "graceful" {
+    // T8B 停启竞态收窄：若标志已被清（新 start 已认领并清理陈旧标志），绝不把 desired 覆写回 false。
+    if outcome.code == 0
+        && outcome.reason == "graceful"
+        && guardian_should_overwrite_desired_on_graceful_exit(is_paused(root), stop_requested(root))
+    {
         if let Err(e) = watcher::write_desired(root, false) {
             logger.warn(&format!("写 desired_state.json 失败: {e}"));
         }
@@ -674,4 +687,14 @@ mod tests {
         assert!(watcher::read_desired(&root), "重复 guard 绝不能写 desired=false");
         assert_eq!(watcher::read_guardian_pid(&root), Some(777777), "重复 guard 绝不能覆盖/删除胜者 guardian.pid");
     }
+    #[test]
+    fn t8b_guardian_only_overwrites_desired_when_stop_flags_present() {
+        // 停止流程正常收尾（paused/stop.request 标志仍在）→ 允许写 desired=false
+        assert!(guardian_should_overwrite_desired_on_graceful_exit(true, false));
+        assert!(guardian_should_overwrite_desired_on_graceful_exit(false, true));
+        assert!(guardian_should_overwrite_desired_on_graceful_exit(true, true));
+        // 标志已被清（新 start 已认领并清理陈旧标志的竞态窗口）→ 绝不覆写 desired=false
+        assert!(!guardian_should_overwrite_desired_on_graceful_exit(false, false));
+    }
+
 }

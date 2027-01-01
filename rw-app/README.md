@@ -1,6 +1,6 @@
-# rw-app · room-watch 桌面壳（Tauri 2，P3a 构建试探）
+# rw-app · room-watch 桌面壳（Tauri 2）
 
-当前仅验证 **Tauri 2 在本机 GNU 工具链（无 MSVC / 无 Windows SDK）下可构建、起 WebView2 窗口并跑通 IPC**；五页功能留给 P3b。
+Tauri 2 桌面壳（本机 GNU 工具链，无 MSVC / 无 Windows SDK）：`src/lib.rs` 为可测核心（状态/事件/人物/设置/启停等业务逻辑与 IPC 命令），`src/main.rs` 为命令薄封装；随包默认模板 `default-config.yaml`（叶子键归属由 `tests/config_leaf_keys_contract.rs` 契约测试守护）。五页前端在 `rw/ui`。
 
 ## 结构
 
@@ -11,7 +11,10 @@ rw/rw-app/
   tauri.conf.json    窗口 1180×760（最小 960×640），frontendDist=../ui/dist，bundle.active=false
   capabilities/default.json   core:default
   icons/icon.ico     最小合法 ICO（32×32，tauri-build 在 Windows 下强制要求）
-  src/main.rs        窗口入口 + ui_ready command + 自检退出
+  default-config.yaml 随包默认配置模板（0.2.11；只保留真实生效键）
+  src/lib.rs         可测核心：状态/事件/人物/设置/启停、更新器（updater.rs：GitHub Releases + 强制 sha256）、自检
+  src/main.rs        IPC 命令薄封装 + 窗口入口
+  tests/             集成测试（人物/语音、存储路径、一致性、契约测试等）
 ```
 
 前端在 `rw/ui`（Vite + 原生 TypeScript），`cargo build` 时内嵌 `../ui/dist`，**不是**从磁盘读 dist。
@@ -21,7 +24,7 @@ rw/rw-app/
 ```bash
 export PATH="/d/Rust/cargo/bin:/d/Rust/mingw64/bin:$PATH" \
        RUSTUP_HOME='D:\Rust\rustup' CARGO_HOME='D:\Rust\cargo'
-cd ui && npm install && npm run build
+cd "C:/Users/Alec/Documents/WorkBuddy Data/room-watch开发/rw/ui" && npm install && npm run build
 cd ..
 # 关 LTO + 单线程：本机并行/带 LTO 时 rustc 曾 0xc0000005 崩溃，见工作笔记 P3a-progress.md
 CARGO_PROFILE_RELEASE_LTO=false CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 \
@@ -64,8 +67,7 @@ cd .. && CARGO_PROFILE_RELEASE_LTO=false cargo run -p rw-app --no-default-featur
 
 `--no-default-features` 关掉 `custom-protocol` 后 `devUrl` 才会生效；日常改完前端直接 `npm run build`（约 0.1s）再 `cargo run -p rw-app` 也可（内嵌 dist，无需重编 Rust）。
 
-## 已知限制（P3a 范围）
+## 已知限制
 
-- 只有一页极简启动页（沿用设计稿 CSS 变量/token），无五页、无数据命令、无托盘/自启。
 - 未验证：无边框/毛玻璃窗口效果、多窗口、`tauri build` 打包（NSIS/MSI）、GNU 下资源编辑（版本信息/图标替换）。
 - 未定位：`rustc` 在 LTO/并行下 0xc0000005 崩溃的根因（本轮只用「关 LTO + 单线程」规避）。

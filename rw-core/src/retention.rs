@@ -566,10 +566,10 @@ fn build_manual_plan(root: &Path, event_ids: &[i64], now_ms: i64) -> Result<Manu
     if req_set.is_empty() {
         return Ok(ManualPlan { found: 0, skipped_active: 0, to_delete_event_ids: Vec::new(), photos: Vec::new(), videos: Vec::new(), kept_ref_photos: HashSet::new(), kept_ref_media: HashSet::new() });
     }
-    let all_events = load_events_readonly(&paths.outbox_db())?;
+    let (cap_root, outbox_db) = crate::paths::configured_data_dirs(root);
+    let all_events = load_events_readonly(&outbox_db)?;
     let refs = load_identity_ref_paths(root, &paths.vision_db())?;
     let owners = build_key_owners(root, &all_events);
-    let cap_root = paths.captures_dir();
 
     let mut found = 0u64;
     let mut skipped_active = 0u64;
@@ -730,7 +730,7 @@ pub fn execute_manual(
     if delete_videos { items.extend(p.videos.iter().cloned()); }
     items.sort_by(|a, b| a.key.cmp(&b.key));
     // 文件处置前预计算计划媒体 key 与命中的活跃独立通知 id；首事务一次取消，commit 后才动文件，无第二 DB 写事务。
-    let db_path = DataPaths::new(root).outbox_db();
+    let db_path = crate::paths::configured_data_dirs(root).1;
     let planned_keys: HashSet<String> = items.iter().map(|i| i.key.clone()).collect();
     let null_outbox_ids = collect_planned_null_outbox_ids(root, &db_path, &planned_keys)?;
     let (deleted_events, removed_outbox_rows) =
@@ -771,14 +771,14 @@ pub fn run_auto_cleanup(
         }),
     };
     let paths = DataPaths::new(root);
+    let (cap_root, outbox_db) = crate::paths::configured_data_dirs(root);
     let refs = load_identity_ref_paths(root, &paths.vision_db())?;
-    let events = load_events_readonly(&paths.outbox_db())?;
+    let events = load_events_readonly(&outbox_db)?;
     let event_ts: HashMap<i64, i64> = events.iter().map(|e| (e.id, e.ts_ms)).collect();
     let active_events: HashSet<i64> = events.iter().filter(|ev| {
         event_mp4_candidate(root, ev).map(|mp4| is_recording_active(&sidecar(&mp4, ".recording"), now_ms)).unwrap_or(false)
     }).map(|ev| ev.id).collect();
     let owners = build_key_owners(root, &events);
-    let cap_root = paths.captures_dir();
     let protect_ms = (policy.protect_seconds.min(i64::MAX as u64 / 1000) * 1000) as i64;
     let day_ms = (policy.keep_days as i64).saturating_mul(86_400_000);
     let day_cutoff = now_ms.saturating_sub(day_ms);
@@ -911,8 +911,18 @@ pub fn run_auto_cleanup(
         final_files.insert(key, item);
     }
 
-    // 容量入选事件必须至少有 1 个文件真正入选才删事件行；天数规则事件行按天数删（排除活跃录像）
-    let mut final_event_ids: BTreeSet<i64> = day_event_ids.into_iter().filter(|id| !active_events.contains(id)).collect();
+    // 容量入选事件必须至少有 1 个文件真正入选才删事件行；天数规则事件行按天数删（排除活跃录像）。
+    // trigger 为 "auto" 或 "manual_rules"（后台自动与 UI“立即按规则清理一次”）时：因 refs 身份引用保护而仍留盘的媒体，
+    // 其事件行（及关联 outbox）一并保留，避免“图留行删”成隐形孤儿。
+    // 按 ID 勾选显式删除走 execute_manual（不经 run_auto_cleanup），保持用户显式删行语义不变。
+    let refs_keep_row = |id: &i64| -> bool {
+        if !matches!(trigger, "auto" | "manual_rules") { return false; }
+        event_media.get(id).into_iter().flatten().any(|it| refs.contains(&it.key) && it.path.is_file())
+    };
+    let mut final_event_ids: BTreeSet<i64> = day_event_ids
+        .into_iter()
+        .filter(|id| !active_events.contains(id) && !refs_keep_row(id))
+        .collect();
     for id in cap_event_ids {
         if active_events.contains(&id) { continue; }
         let has_file = event_media.get(&id).into_iter().flatten().any(|it| final_files.contains_key(&it.key));
@@ -922,7 +932,7 @@ pub fn run_auto_cleanup(
     let final_files_vec: Vec<MediaItem> = final_files.into_values().collect();
 
     // 单一首事务取消关联与计划内独立待发通知 + 删 events 行 -> 事务外处置文件（无第二 DB 写事务）
-    let db_path = paths.outbox_db();
+    let db_path = outbox_db;
     let planned_keys: HashSet<String> = final_files_vec.iter().map(|i| i.key.clone()).collect();
     let null_outbox_ids = collect_planned_null_outbox_ids(root, &db_path, &planned_keys)?;
     let (deleted_events, _) = commit_db_tx_first(&db_path, &final_ids_vec, &null_outbox_ids)?;
@@ -1183,6 +1193,120 @@ mod tests {
 
     fn real_disposer(batch: &[PathBuf]) -> Vec<bool> {
         batch.iter().map(|p| { let _ = fs::remove_file(p); !p.exists() }).collect()
+    }
+
+    #[test]
+    fn auto_cleanup_refs_protected_keeps_event_row_and_outbox() {
+        let f = Fixture::new("refs_row_keep");
+        let n = now();
+        let day = 86_400_000i64;
+        let ref_jpg = f.cap("ref_keep.jpg");
+        let plain_jpg = f.cap("plain_old.jpg");
+        f.write_file(&ref_jpg, b"ref-jpg");
+        f.set_age_ms(&ref_jpg, 40 * day);
+        f.write_file(&plain_jpg, b"plain-jpg");
+        f.set_age_ms(&plain_jpg, 40 * day);
+        f.create_vision(&[]);
+        // 用 embeddings.face_path 模拟聚类身份引用（而非 clusters.best_face_path）
+        let vc = Connection::open(f.paths().vision_db()).unwrap();
+        vc.execute("INSERT INTO embeddings(id, face_path) VALUES(99, ?1)", rusqlite::params![ref_jpg.to_string_lossy().to_string()]).unwrap();
+        drop(vc);
+
+        let db = f.open_db();
+        f.insert_event(&db, 101, n - 40 * day, Some(&ref_jpg), None);
+        f.insert_event(&db, 102, n - 40 * day, Some(&plain_jpg), None);
+        f.add_outbox(&db, Some(101), r#"{"a":1}"#, "pending");
+        f.add_outbox(&db, Some(102), r#"{"a":2}"#, "pending");
+
+        let r = run_auto_cleanup(&f.root, &RetentionPolicy::default(), "auto", n, &real_disposer, &|| false).unwrap();
+        assert_eq!(r.removed_events, 1, "仅无引用超期事件删行");
+        assert!(ref_jpg.exists(), "refs 身份引用照片必须保留在磁盘");
+        assert!(!plain_jpg.exists(), "无引用超期照片应被删除");
+        assert_eq!(f.event_count(), 1, "refs 保护图对应的事件行也必须保留，不能成隐形孤儿");
+        let alive_ids: Vec<i64> = db.with_conn(|c| {
+            let mut st = c.prepare("SELECT id FROM events ORDER BY id").unwrap();
+            let rows = st.query_map([], |r| r.get(0)).unwrap().map(|x| x.unwrap()).collect();
+            Ok(rows)
+        }).unwrap();
+        assert_eq!(alive_ids, vec![101]);
+        let ob_kept: i64 = db.with_conn(|c| Ok(c.query_row("SELECT COUNT(*) FROM outbox WHERE event_id=101", [], |r| r.get(0)).unwrap())).unwrap();
+        assert_eq!(ob_kept, 1, "保留事件关联的 outbox 不随本规则删除");
+
+    }
+
+    #[test]
+    fn manual_rules_cleanup_refs_protected_keeps_event_row_and_outbox() {
+        let f = Fixture::new("refs_manual_rules_keep");
+        let n = now();
+        let day = 86_400_000i64;
+        let ref_jpg = f.cap("mr_ref_keep.jpg");
+        let plain_jpg = f.cap("mr_plain_old.jpg");
+        f.write_file(&ref_jpg, b"mr-ref-jpg");
+        f.set_age_ms(&ref_jpg, 40 * day);
+        f.write_file(&plain_jpg, b"mr-plain-jpg");
+        f.set_age_ms(&plain_jpg, 40 * day);
+        f.create_vision(&[]);
+        let vc = Connection::open(f.paths().vision_db()).unwrap();
+        vc.execute("INSERT INTO embeddings(id, face_path) VALUES(98, ?1)", rusqlite::params![ref_jpg.to_string_lossy().to_string()]).unwrap();
+        drop(vc);
+
+        let db = f.open_db();
+        f.insert_event(&db, 101, n - 40 * day, Some(&ref_jpg), None);
+        f.insert_event(&db, 102, n - 40 * day, Some(&plain_jpg), None);
+        f.add_outbox(&db, Some(101), r#"{"src":"mr1"}"#, "pending");
+        f.add_outbox(&db, Some(102), r#"{"src":"mr2"}"#, "pending");
+
+        // UI“立即按规则清理一次”走 run_auto_cleanup(trigger="manual_rules")，必须与 auto 一样保护 refs 图对应的事件行
+        let r = run_auto_cleanup(&f.root, &RetentionPolicy::default(), "manual_rules", n, &real_disposer, &|| false).unwrap();
+        assert_eq!(r.removed_events, 1, "manual_rules 仅物理删除无引用超期事件行，refs 保护行保留");
+        assert!(ref_jpg.exists(), "refs 引用照片留盘");
+        assert!(!plain_jpg.exists(), "无引用超期照片被物理清理");
+        assert_eq!(f.event_count(), 1, "manual_rules 下 refs 保护事件行不得删成隐形孤儿");
+        let alive_ids: Vec<i64> = db.with_conn(|c| {
+            let mut st = c.prepare("SELECT id FROM events ORDER BY id").unwrap();
+            let rows = st.query_map([], |r| r.get(0)).unwrap().map(|x| x.unwrap()).collect();
+            Ok(rows)
+        }).unwrap();
+        assert_eq!(alive_ids, vec![101]);
+        let ob101: i64 = db.with_conn(|c| Ok(c.query_row("SELECT COUNT(*) FROM outbox WHERE event_id=101", [], |r| r.get(0)).unwrap())).unwrap();
+        assert_eq!(ob101, 1, "保留事件 101 的关联 outbox 不随 manual_rules 删除");
+        let ob102: i64 = db.with_conn(|c| Ok(c.query_row("SELECT COUNT(*) FROM outbox WHERE event_id=102", [], |r| r.get(0)).unwrap())).unwrap();
+        assert_eq!(ob102, 0, "被清理事件 102 的关联 outbox 随事务删除");
+
+        // 按 ID 勾选显式删除 execute_manual 不受 refs_keep_row 影响：仍显式删行（引用图本身仍受 refs 保护留盘）
+        let s = execute_manual(&f.root, &[101], true, true, n, &real_disposer, &|| false).unwrap();
+        assert_eq!(s.deleted_events, 1, "execute_manual 显式按 ID 删除事件行语义不变");
+        assert_eq!(f.event_count(), 0);
+        assert!(ref_jpg.exists(), "显式删行也不删身份引用照片");
+    }
+
+    #[test]
+    fn retention_uses_configured_snapshot_and_outbox_paths() {
+        let f = Fixture::new("custom_ret_paths");
+        let n = now();
+        fs::write(f.root.join("config.yaml"), r#"snapshot:
+  dir: custom_cap
+outbox:
+  database: custom_db/events.db
+"#).unwrap();
+        let cap_dir = f.root.join("custom_cap");
+        fs::create_dir_all(&cap_dir).unwrap();
+        let jpg = cap_dir.join("old_custom.jpg");
+        f.write_file(&jpg, b"custom-old");
+        f.set_age_ms(&jpg, 40 * 86_400_000);
+        let custom_db = f.root.join("custom_db/events.db");
+        let db = Db::open(&custom_db).unwrap();
+        f.insert_event(&db, 55, n - 40 * 86_400_000, Some(&jpg), None);
+        drop(db);
+
+        let prev = preview_manual(&f.root, &[55], n).unwrap();
+        assert_eq!(prev.found_events, 1, "手动预览必须读自定义 outbox 库");
+        assert_eq!(prev.photo_count, 1, "手动预览必须在自定义抓拍目录内匹配图片");
+
+        let r = run_auto_cleanup(&f.root, &RetentionPolicy::default(), "auto", n, &real_disposer, &|| false).unwrap();
+        assert_eq!(r.removed_events, 1, "自动清理必须删自定义库中的到期事件");
+        assert!(!jpg.exists(), "自动清理必须删自定义目录中的到期图片");
+        assert!(!f.paths().outbox_db().exists(), "不得误建/误用默认 outbox.db");
     }
 
     #[test]

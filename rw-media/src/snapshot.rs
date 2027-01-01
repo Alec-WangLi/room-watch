@@ -96,6 +96,23 @@ pub fn snapshot_path(captures_root: &Path, stamp: &LocalStamp) -> PathBuf {
     captures_root.join(&stamp.date).join(format!("{}.jpg", stamp.hms))
 }
 
+/// 毫秒+序号唯一抓拍路径：`<root>/<date>/<HHMMSS_mmm_NNNN>.jpg`。
+/// 同进程同毫秒靠 AtomicU64 单调序号区分；若磁盘已存在（跨进程/重启撞号）继续递增后缀直到不存在。
+pub fn snapshot_path_millis(captures_root: &Path, stamp: &LocalStamp, ts_ms: i64) -> PathBuf {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let dir = captures_root.join(&stamp.date);
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let mut n = seq % 10000;
+    loop {
+        let stem = format!("{}_{:03}_{:04}", stamp.hms, ts_ms.rem_euclid(1000), n);
+        let candidate = dir.join(format!("{stem}.jpg"));
+        if !candidate.exists() {
+            return candidate;
+        }
+        n = (n + 1) % 10000;
+    }
+}
+
 /// 同名并列：`120530.jpg` -> `120530.mp4`。
 pub fn video_path_for(snapshot: &Path) -> PathBuf {
     snapshot.with_extension("mp4")
@@ -155,6 +172,40 @@ mod tests {
         let stamp = LocalStamp::from_parts(2026, 1, 2, 3, 4, 5);
         assert_eq!(stamp.date, "2026-01-02");
         assert_eq!(stamp.hms, "030405");
+    }
+
+    #[test]
+    fn snapshot_path_millis_unique_collision_checked_and_stem_format() {
+        let root = tmp_dir("millis");
+        let _ = fs::remove_dir_all(&root);
+        let stamp = LocalStamp::from_parts(2026, 12, 27, 12, 5, 30);
+        let mut set = std::collections::HashSet::new();
+        for _ in 0..50 {
+            let p = snapshot_path_millis(&root, &stamp, 1_700_000_000_123);
+            assert_eq!(p.parent(), Some(root.join(&stamp.date).as_path()));
+            let stem = p.file_stem().unwrap().to_str().unwrap().to_string();
+            let parts: Vec<&str> = stem.split('_').collect();
+            assert_eq!(parts.len(), 3, "HHMMSS_mmm_NNNN 三段格式: {stem}");
+            assert_eq!(parts[0], "120530");
+            assert_eq!(parts[1], "123");
+            assert_eq!(parts[2].len(), 4);
+            assert!(parts[2].bytes().all(|b| b.is_ascii_digit()));
+            assert_eq!(video_path_for(&p).file_stem(), p.file_stem());
+            assert!(set.insert(p), "同一进程同一毫秒连续调用绝不重名");
+        }
+        // 磁盘已存在撞号文件时继续递增后缀直到不存在
+        let first = snapshot_path_millis(&root, &stamp, 1_700_000_000_123);
+        fs::create_dir_all(first.parent().unwrap()).unwrap();
+        fs::write(&first, b"occupied").unwrap();
+        for _ in 0..5 {
+            let next = snapshot_path_millis(&root, &stamp, 1_700_000_000_123);
+            assert_ne!(next, first, "磁盘已存在的候选名必须避开");
+            assert!(!next.exists());
+        }
+        // 负余数毫秒也保持 000-999
+        let neg = snapshot_path_millis(&root, &stamp, -1);
+        assert_eq!(neg.file_stem().unwrap().to_str().unwrap().split('_').nth(1), Some("999"));
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

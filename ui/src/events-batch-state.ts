@@ -1,7 +1,7 @@
 // B3：事件筛选、批量选择与删除预览/汇总纯函数（无 DOM / Tauri 依赖，可由 Node --experimental-strip-types 直接加载）
 
 export type UiEventFilter = {
-  kindCategory: 'all' | 'owner' | 'known' | 'stranger';
+  kindCategory: 'all' | 'owner' | 'family' | 'guest' | 'known' | 'stranger' | 'blocked' | 'ignored';
   fromDate: string;
   toDate: string;
   query: string;

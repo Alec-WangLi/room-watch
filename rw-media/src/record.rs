@@ -177,6 +177,24 @@ pub fn ready_marker_for(video: &Path) -> PathBuf {
     PathBuf::from(s)
 }
 
+/// 以不截断方式刷新 `.recording` mtime；文件缺失/为空时写入一小段非敏感文本后刷新时间。
+pub fn touch_recording_marker_file(marker: &Path) -> Result<(), String> {
+    let mut f = fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(marker)
+        .map_err(|e| format!("打开录像标记失败 {}: {e}", marker.display()))?;
+    let empty = f.metadata().map(|m| m.len() == 0).unwrap_or(true);
+    if empty {
+        f.write_all(format!("recording pid={}\n", std::process::id()).as_bytes())
+            .map_err(|e| format!("写入录像标记失败 {}: {e}", marker.display()))?;
+    }
+    f.set_times(fs::FileTimes::new().set_modified(std::time::SystemTime::now()))
+        .map_err(|e| format!("刷新录像标记时间失败 {}: {e}", marker.display()))?;
+    Ok(())
+}
+
 #[derive(Debug, Clone)]
 pub struct RecordOutcome {
     pub path: PathBuf,
@@ -206,6 +224,7 @@ pub struct Recorder {
     pub dropped: u64,
     pub frames_seen: u64,
     last_error: Option<String>,
+    last_touch: Instant,
 }
 
 impl Recorder {
@@ -227,6 +246,7 @@ impl Recorder {
             dropped: 0,
             frames_seen: 0,
             last_error: None,
+            last_touch: Instant::now(),
         }
     }
 
@@ -263,6 +283,12 @@ impl Recorder {
             self.size = Some((frame.width, frame.height));
         }
         if self.active.is_some() {
+            // 每 ≥5 秒自动刷新一次 .recording mtime；失败只记 last_error，绝不中断正常录像写帧
+            if self.last_touch.elapsed() >= Duration::from_secs(5) {
+                if let Err(e) = self.touch_recording_marker() {
+                    self.last_error = Some(e);
+                }
+            }
             let mut failed = false;
             if let Some(active) = self.active.as_ref() {
                 if let Some(tx) = active.tx.as_ref() {
@@ -312,6 +338,7 @@ impl Recorder {
         let _ = fs::remove_file(ready_marker_for(path));
         fs::write(&rec_marker, format!("started_ms={_now_ms}\n"))
             .map_err(|e| format!("写入录像开始标记失败 {}: {e}", rec_marker.display()))?;
+        self.last_touch = Instant::now();
         let active = match spawn_active(&self.cfg, &encoder, path, w, h, pre) {
             Ok(a) => a,
             Err(e) => {
@@ -320,7 +347,19 @@ impl Recorder {
             }
         };
         self.active = Some(active);
+        self.last_touch = Instant::now();
         Ok(path.to_path_buf())
+    }
+
+    /// 录像进行中刷新 `.recording` 心跳（供外层循环/断流无帧期间周期调用）；无活跃录像返回 `Ok(false)`。
+    pub fn touch_recording_marker(&mut self) -> Result<bool, String> {
+        let Some(active) = self.active.as_ref() else {
+            return Ok(false);
+        };
+        let marker = recording_marker_for(&active.path);
+        touch_recording_marker_file(&marker)?;
+        self.last_touch = Instant::now();
+        Ok(true)
     }
 
     /// 收尾：关闭输入 → 等 ffmpeg 写完 moov → 超时强杀并报错。
@@ -623,6 +662,32 @@ mod tests {
             px.copy_from_slice(&rgb);
         }
         Frame { rgb: data, width: w, height: h, ts_ms: 0 }
+    }
+
+    #[test]
+    fn touch_recording_marker_updates_mtime_keeps_content_and_idle_returns_false() {
+        let mut rec = Recorder::new(RecordConfig::default());
+        assert_eq!(rec.touch_recording_marker().unwrap(), false, "无活跃录像返回 Ok(false)");
+
+        let dir = std::env::temp_dir().join(format!("rw_rec_touch_{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let marker = dir.join("test.mp4.recording");
+        let content = b"started_ms=1700000000000 keep-me";
+        fs::write(&marker, content).unwrap();
+        let old = std::time::SystemTime::now() - Duration::from_secs(120);
+        fs::File::options().write(true).open(&marker).unwrap().set_modified(old).unwrap();
+        let before = fs::metadata(&marker).unwrap().modified().unwrap();
+        assert!(before.elapsed().unwrap() >= Duration::from_secs(100));
+
+        touch_recording_marker_file(&marker).unwrap();
+        assert_eq!(fs::read(&marker).unwrap(), content, "touch 不得截断或损坏 marker 原有内容");
+        let after = fs::metadata(&marker).unwrap().modified().unwrap();
+        assert!(after.elapsed().unwrap() < Duration::from_secs(5), "mtime 已刷新为当前时间: {after:?}");
+
+        fs::remove_file(&marker).unwrap();
+        touch_recording_marker_file(&marker).unwrap();
+        assert!(fs::metadata(&marker).unwrap().len() > 0, "marker 丢失时重建并写入非敏感文本");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

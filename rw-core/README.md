@@ -8,7 +8,7 @@ room-watch Rust 重写的监控主干（P2a）：配置深合并与路径归一�
 export PATH="/d/Rust/cargo/bin:/d/Rust/mingw64/bin:$PATH"
 export RUSTUP_HOME='D:\Rust\rustup' CARGO_HOME='D:\Rust\cargo'
 export ORT_DYLIB_PATH='D:\Rust\onnxruntime\onnxruntime.dll'
-cd <仓库根>
+cd "C:/Users/Alec/Documents/WorkBuddy Data/room-watch开发/rw"
 cargo test -p rw-core
 cargo build --release -p rw-core
 ```
@@ -19,7 +19,7 @@ cargo build --release -p rw-core
 
 | 文件 | 职责 |
 |---|---|
-| `src/config.rs` | `AppConfig`：`vision`(rw-vision `VisionConfig`) / `notify` / `outbox` / `monitor` / `storage` / `gallery` 强类型；其余段以 `serde_yaml::Value` 透传（无错解析、容忍未知键）。`merge_yaml` 深合并、`normalize_paths_yaml` 路径归一（纯函数）、`load_config(_with_root)`、`set_local_value`（只写 `config.local.yaml`） |
+| `src/config.rs` | `AppConfig`：`vision`(rw-vision `VisionConfig`) / `notify` / `outbox` / `monitor` / `storage` / `gallery` 强类型（gallery 段已无功能消费方，仅保留结构兼容）；其余段以 `serde_yaml::Value` 透传（无错解析、容忍未知键）。`merge_yaml` 深合并、`normalize_paths_yaml` 路径归一（纯函数）、`load_config(_with_root)`、`set_local_value`（写前 `validate_merged_doc` schema 校验，失败不落盘）、`merged_effective_doc`（`config show` 用，保留 `ui` 等强类型之外的段） |
 | `src/paths.rs` | `DataPaths{root}`：`captures_dir/db_dir/outbox_db/vision_db/state_dir/logs_dir/media_dir`，全部由数据根推导，不写死盘符 |
 | `src/redact.rs` | 凭据打码：`redact_wecom_webhook`（留 `...key=***`）、`redact_yaml_value` / `redact_config`（wecom_bot.webhook、wxpusher.app_token/uid、serverchan.sendkey、gallery.token）、`redact_text`（日志行） |
 | `src/event.rs` | `EventRecord { id, ts_ms, kind, label, person_id, cluster_id, name, hits, snapshot_path, video_path, prompt, meta_json }` |
@@ -56,24 +56,20 @@ notify:
   wecom_bot:
     webhook: "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=..."   # 只放 config.local.yaml
     send_video: true
-    events: true
-    digest: true
+    events: true                # T2 起真实生效：入队/worker/渠道三层过滤
     video: { max_mb: 18, width: 854, fps: 12, audio: true, ffmpeg: null }
-  wxpusher: { app_token: "", uid: "", events: true, digest: true }
-  serverchan: { sendkey: "", events: true, digest: true }
-  webhook: { url: "", timeout_seconds: 10, max_image_mb: 1, events: true, digest: true }
+  wxpusher: { app_token: "", uid: "", events: true }
+  serverchan: { sendkey: "", events: true }
+  webhook: { url: "", timeout_seconds: 10, max_image_mb: 1, events: true }
 outbox:
-  database: var/db/outbox.db
+  database: var/db/outbox.db    # 事件表也在这个库（无独立 events.db）
   media_dir: var/outbox
-  max_age_days: 7
-  max_total_mb: 2048
-  initial_backoff_ms: 5000      # P2a 新增
-  max_backoff_ms: 86400000      # P2a 新增
-  max_pending: 1000             # P2a 新增
-monitor: { heartbeat_url: "", heartbeat_fail_url: "", heartbeat_start_url: "", heartbeat_interval_seconds: 300, heartbeat_timeout_seconds: 10 }
-storage: { database: var/db/events.db, status: var/state/status.json, max_total_gb: 20, min_free_gb: 3, check_minutes: 10, protect_seconds: 300, warn_days: 7 }
-gallery: { host: 127.0.0.1, port: 8765, token: "" }
+monitor: { heartbeat_url: "", heartbeat_fail_url: "", heartbeat_start_url: "", heartbeat_timeout_seconds: 10 }
+storage: { max_total_gb: 20, min_free_gb: 3, check_minutes: 10, protect_seconds: 300, warn_days: 7 }
 vision: <rw_vision::VisionConfig 全部默认值>
+# 注：旧示例中的 notify.*.digest（每日摘要，无调度）、monitor.heartbeat_interval_seconds、
+# storage.database/status、gallery.*、outbox.max_age_days/max_total_mb 均已确认无消费方，
+# 0.2.10 起从默认模板移除（结构体字段保留兼容，缺省值生效）。
 ```
 
 路径归一：`vision.models.*`、`snapshot.dir`、`storage.database/status`、`outbox.database/media_dir`、`detector.*`、`face.model`、`identity.owner_file`、`voice.cache_dir`、`health.*`、`guardian.*` 的相对路径一律按数据根（配置目录，或 `--root`）转绝对；绝对路径原样保留。
@@ -134,7 +130,6 @@ for item in outbox.due(now_ms, 20)? {
 
 ## 已知限制 / 未验证
 
-- 真实外发（`--send`）未在本机验证（无真实凭据）；`UreqTransport` 只做了编译验证。
-- 录像压缩未实现：`VideoTranscoder` 接口已留，未注入时超 `max_mb` 只发文字。
-- `outbox.max_age_days` / `max_total_mb` 清理与 `outbox drain` 真实投递留待 P2c。
+- 录像压缩未实现：`VideoTranscoder` 接口已留，未注入时超 `max_mb` 不发送录像文件——T2 起会发送明确的「未推送」说明并把该投递标为非成功（不再重试、不谎称已压缩）；小录像按实际产物发送文件消息。
+- `outbox.max_age_days` / `max_total_mb` 定期清理仍未实现；两键已确认零消费并从默认模板移除（0.2.10）。
 - 重试会重发整条消息（图片+文字），为 at-least-once 语义。

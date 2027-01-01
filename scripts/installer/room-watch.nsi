@@ -1,15 +1,21 @@
 ﻿; room-watch NSIS installer (F2b). UTF-8 with BOM (required for Chinese literals); Unicode true.
 ; Build with rw\scripts\build-installer.ps1, which passes:
-;   /DVERSION=0.2.10 /DSTAGE=<stage dir> /DOUTFILE=<temp exe> /DAPP_SIZE_KB=<kb>
+;   /DVERSION=0.2.11 /DSTAGE=<stage dir> /DOUTFILE=<temp exe> /DAPP_SIZE_KB=<kb>
 
 Unicode true
 SetCompressor /SOLID lzma
 
 !include "MUI2.nsh"
 !include "LogicLib.nsh"
+!include "FileFunc.nsh"
+
+Var RW_DATA_ROOT
+Var RW_REL
+Var RW_INSTALLED_UPD
+Var RW_KILL_STARTED
 
 !ifndef VERSION
-  !define VERSION "0.2.10"
+  !define VERSION "0.2.11"
 !endif
 !ifndef STAGE
   !error "STAGE is not defined. Pass /DSTAGE=<staging directory>."
@@ -60,6 +66,77 @@ ShowUnInstDetails show
 Function .onInit
   SetRegView 64
   SetShellVarContext current
+
+  StrCpy $RW_DATA_ROOT "$LOCALAPPDATA\room-watch"
+  StrCpy $RW_REL "0"
+  StrCpy $RW_INSTALLED_UPD "0"
+  StrCpy $RW_KILL_STARTED "0"
+
+  ${GetParameters} $0
+
+  ClearErrors
+  ${GetOptions} $0 "/RWDATAROOT=" $1
+  IfErrors opt_root_fallback
+  Goto opt_root_after
+opt_root_fallback:
+  ; Rust Command::arg 对含空格参数整体加外引号（如 "/RWDATAROOT=D:\my dir"），
+  ; GetOptions 会跳过外引号内 token；显式提取 "/RWDATAROOT=..." 中的值兜底。
+  StrLen $3 $0
+  IntOp $3 $3 - 13
+  StrCpy $4 0
+  StrCpy $1 ""
+opt_root_scan_loop:
+  IntCmp $4 $3 opt_root_after opt_root_scan_body opt_root_after
+opt_root_scan_body:
+  StrCpy $5 $0 13 $4
+  StrCmp $5 '"/RWDATAROOT=' opt_root_extract opt_root_scan_next
+opt_root_extract:
+  IntOp $6 $4 + 13
+opt_root_extract_char:
+  StrCpy $7 $0 1 $6
+  StrCmp $7 '"' opt_root_after
+  StrCmp $7 "" opt_root_after
+  StrCpy $1 "$1$7"
+  IntOp $6 $6 + 1
+  Goto opt_root_extract_char
+opt_root_scan_next:
+  IntOp $4 $4 + 1
+  Goto opt_root_scan_loop
+opt_root_after:
+  ${If} $1 != ""
+    StrCpy $RW_DATA_ROOT $1
+  ${EndIf}
+  ${If} $RW_DATA_ROOT == ""
+    StrCpy $RW_DATA_ROOT "$LOCALAPPDATA\room-watch"
+  ${EndIf}
+  ; 防御性剥离末尾残留双引号与多余末尾反斜杠（盘符根 D:\ 保留必要分隔符）
+  StrCpy $2 $RW_DATA_ROOT 1 -1
+  ${If} $2 == '"'
+    StrCpy $RW_DATA_ROOT $RW_DATA_ROOT -1
+  ${EndIf}
+  StrLen $3 $RW_DATA_ROOT
+  ${If} $3 > 3
+    StrCpy $2 $RW_DATA_ROOT 1 -1
+    ${If} $2 == '\'
+      StrCpy $RW_DATA_ROOT $RW_DATA_ROOT -1
+    ${EndIf}
+  ${EndIf}
+
+  ClearErrors
+  ${GetOptions} $0 "/RWREL=" $1
+  IfErrors opt_rel_done
+  ${If} $1 == "1"
+    StrCpy $RW_REL "1"
+  ${EndIf}
+opt_rel_done:
+
+  ClearErrors
+  ${GetOptions} $0 "/RWINSTALLED=" $1
+  IfErrors opt_installed_done
+  ${If} $1 == "1"
+    StrCpy $RW_INSTALLED_UPD "1"
+  ${EndIf}
+opt_installed_done:
 FunctionEnd
 
 Function CheckInstalledRunning
@@ -134,6 +211,7 @@ cancel_install:
   Abort
 
 kill_procs:
+  StrCpy $RW_KILL_STARTED "1"
   Call KillInstalledRunning
   Sleep 800
   ; 再确认一次：进程退出（文件锁释放）可能有一小段延迟
@@ -181,20 +259,31 @@ flag_ok:
   CreateDirectory "$SMPROGRAMS\room-watch"
   CreateShortCut "$SMPROGRAMS\room-watch\room-watch.lnk" "$INSTDIR\rw-app.exe" "" "$INSTDIR\rw-app.exe" 0
 
+  ; ---- T8A: 已开启自启时按新安装目录与数据根刷新自启命令（未开启用户不强开） ----
+  ReadRegStr $0 HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "room-watch"
+  ${If} $0 != ""
+    ${If} ${FileExists} "$INSTDIR\rw-aux-cli.exe"
+      nsExec::ExecToStack '"$INSTDIR\rw-aux-cli.exe" autostart --enable --app-dir "$INSTDIR" --root "$RW_DATA_ROOT" --json'
+      Pop $0
+      Pop $1
+    ${EndIf}
+  ${EndIf}
+
   ; ---- F7-B4: 安装/升级收尾自动恢复监控 ----
   ; --if-desired 只在 desired_state.json 为 true（升级前监控在跑 / 用户期望开启）时拉起；
   ; 用户主动停止过（false）或全新安装（无该文件）时跳过。失败不影响安装结果。
   ${If} ${FileExists} "$INSTDIR\rw-agent-cli.exe"
-    nsExec::ExecToStack '"$INSTDIR\rw-agent-cli.exe" start --if-desired --root "$LOCALAPPDATA\room-watch" --config "$LOCALAPPDATA\room-watch\config.yaml"'
+    nsExec::ExecToStack '"$INSTDIR\rw-agent-cli.exe" start --if-desired --root "$RW_DATA_ROOT" --config "$RW_DATA_ROOT\config.yaml"'
     Pop $0
     Pop $1
   ${EndIf}
 
-  ; ---- F7-B4: 应用内更新（静默安装 /S）装完后自动重启界面 ----
-  ; update_relaunch 标记只有 in-app updater 会写，交互式手动安装不会出现。
-  ${If} ${FileExists} "$LOCALAPPDATA\room-watch\var\state\update_relaunch"
-    Delete "$LOCALAPPDATA\room-watch\var\state\update_relaunch"
-    Exec '"$INSTDIR\rw-app.exe"'
+  ; ---- F7-B4 / T7: 应用内更新装完后按 RW_REL 标记与自定义 root 拉起界面 ----
+  ${If} $RW_REL == "1"
+    ${If} ${FileExists} "$RW_DATA_ROOT\var\state\update_relaunch"
+      Delete "$RW_DATA_ROOT\var\state\update_relaunch"
+      Exec '"$INSTDIR\rw-app.exe" --root "$RW_DATA_ROOT"'
+    ${EndIf}
   ${EndIf}
   Goto sec_main_done
 
@@ -206,6 +295,24 @@ dir_fail_silent:
   Abort
 sec_main_done:
 SectionEnd
+
+; T7: 杀进程/覆盖过程中安装失败（或 Abort）时尽力恢复期望监控与界面，并清理一次性重启 marker。
+Function .onInstFailed
+  ${If} $RW_KILL_STARTED == "1"
+    ${If} ${FileExists} "$INSTDIR\rw-agent-cli.exe"
+      nsExec::ExecToStack '"$INSTDIR\rw-agent-cli.exe" start --if-desired --root "$RW_DATA_ROOT" --config "$RW_DATA_ROOT\config.yaml"'
+      Pop $0
+      Pop $1
+    ${EndIf}
+    ${If} ${FileExists} "$RW_DATA_ROOT\var\state\update_relaunch"
+      ${If} ${FileExists} "$INSTDIR\rw-app.exe"
+        Exec '"$INSTDIR\rw-app.exe" --root "$RW_DATA_ROOT"'
+      ${EndIf}
+      Delete "$RW_DATA_ROOT\var\state\update_relaunch"
+    ${EndIf}
+    StrCpy $RW_KILL_STARTED "0"
+  ${EndIf}
+FunctionEnd
 
 Section "创建桌面快捷方式" SecDesktop
   SetShellVarContext current

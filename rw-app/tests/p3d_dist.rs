@@ -49,11 +49,11 @@ fn default_config_template_parses_and_resolves_relative_to_root() {
         .expect("detector.onnx_model must exist");
     assert_eq!(norm(det_model), expect("models/yolov8n.onnx"));
 
-    // record 段：ffmpeg 保持裸命令名（由运行期同目录查找），audio.ffmpeg 同为 ffmpeg
+    // record 段：ffmpeg 保持裸命令名（由运行期同目录查找）；record.audio 段已确认无消费方，
+    // T10A 起从默认模板移除（见 tests/config_leaf_keys_contract.rs DEAD_KEYS），不再断言。
     let rec = cfg.record.as_ref().expect("record section");
     assert_eq!(rec.get("ffmpeg").and_then(|v| v.as_str()), Some("ffmpeg"));
-    let audio_ffmpeg = rec.get("audio").and_then(|a| a.get("ffmpeg")).and_then(|v| v.as_str());
-    assert_eq!(audio_ffmpeg, Some("ffmpeg"));
+    assert!(rec.get("audio").is_none(), "record.audio 死键不得回归默认模板");
 
     // 关键默认值（与界面设置页读取一致）
     assert_eq!(cfg.camera.as_ref().and_then(|c| c.get("index")).and_then(|v| v.as_u64()), Some(0));

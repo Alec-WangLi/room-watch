@@ -8,14 +8,14 @@ Builds dist\room-watch-<Version>-setup.exe from dist\room-watch-<Version>-win-x6
 Usage (from anywhere):
   powershell -NoProfile -ExecutionPolicy Bypass -File rw\scripts\build-installer.ps1
 Optional:
-  -Version <x.y.z>   default 0.2.10
+  -Version <x.y.z>   default 0.2.11
   -Stage <dir>       default <repo>\dist\room-watch-<Version>-win-x64
   -NsisDir <dir>     default D:\Rust\nsis (must contain makensis.exe)
   -OutFile <file>    default <repo>\dist\room-watch-<Version>-setup.exe
   -SkipChecks        skip staging-directory validation (18 files / no runtime data)
 #>
 param(
-    [string]$Version = "0.2.10",
+    [string]$Version = "0.2.11",
     [string]$Stage = "",
     [string]$NsisDir = "D:\Rust\nsis",
     [string]$OutFile = "",

@@ -150,7 +150,7 @@ fn wecom_bot_sends_text_image_and_video_with_mock() {
 fn wecom_bot_video_over_limit_degrades_to_text_only() {
     let cfg = wecom_cfg();
     let big = temp_file("big", 1_500_000); // > max_mb=1
-    let mock = Mock::new(vec![ok(r#"{"errcode":0,"errmsg":"ok"}"#)]);
+    let mock = Mock::new(vec![ok(r#"{"errcode":0,"errmsg":"ok"}"#), ok(r#"{"errcode":0,"errmsg":"ok"}"#)]);
     let ch = build_channel("wecom_bot", &cfg, mock.clone()).unwrap();
     let msg = Message {
         text: "本人进入房间".into(),
@@ -158,13 +158,22 @@ fn wecom_bot_video_over_limit_degrades_to_text_only() {
         ..Message::default()
     };
     let res = ch.send(&msg);
-    assert!(res.ok, "超限应降级只发文字而不是失败: {res:?}");
+    // T2 契约：超限视频未推送不得伪装 delivered；说明文字送达后返回非重试终态失败（failed_permanent）。
+    assert!(!res.ok && !res.retryable, "超限视频应返回非重试永久失败: {res:?}");
     let reqs = mock.reqs();
-    assert_eq!(reqs.len(), 1, "只应发一条文字，不应 upload_media: {reqs:?}");
+    assert_eq!(reqs.len(), 2, "应发主文字 + 未推送视频说明文字，不应 upload_media: {reqs:?}");
     match &reqs[0] {
         Recorded::Json { body, .. } => {
             assert_eq!(body["msgtype"], "text");
             assert_eq!(body["text"]["content"], "本人进入房间");
+        }
+        other => panic!("{other:?}"),
+    }
+    match &reqs[1] {
+        Recorded::Json { body, .. } => {
+            assert_eq!(body["msgtype"], "text");
+            let note = body["text"]["content"].as_str().unwrap_or("");
+            assert!(note.contains("未推送视频") && note.contains("仅本机可看"), "{note}");
         }
         other => panic!("{other:?}"),
     }

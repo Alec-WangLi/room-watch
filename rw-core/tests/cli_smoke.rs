@@ -146,3 +146,70 @@ fn cli_smoke_config_outbox_notify() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn t8b_config_show_includes_ui_section_yaml_and_json_masks_secrets() {
+    let dir = temp_dir("t8b-show-ui");
+    let cfg = dir.join("config.yaml");
+    std::fs::write(&cfg, MAIN_CFG).unwrap();
+    std::fs::write(
+        dir.join("config.local.yaml"),
+        "ui:\n  theme: dark\n  refresh_ms: 3000\nnotify:\n  wxpusher:\n    app_token: \"LOCAL-TOKEN-XYZ\"\n",
+    )
+    .unwrap();
+    let cfg_s = cfg.to_str().unwrap();
+    // yaml 形态必须包含 ui 段
+    let o = run(&["--config", cfg_s, "config", "show"]);
+    assert!(o.status.success(), "{}{}", stdout(&o), stderr(&o));
+    let s = stdout(&o);
+    assert!(s.contains("ui:"), "config show 丢失 ui 段: {s}");
+    assert!(s.contains("theme: dark"), "{s}");
+    // 敏感叶子仍走既有打码规则
+    assert!(s.contains("key=***"), "{s}");
+    assert!(!s.contains("LOCAL-TOKEN-XYZ") && !s.contains("REPLACE_ME"), "show 泄漏凭据: {s}");
+    // json 形态同样保留 ui
+    let o = run(&["--config", cfg_s, "config", "show", "--json"]);
+    assert!(o.status.success(), "{}{}", stdout(&o), stderr(&o));
+    let s = stdout(&o);
+    let v: serde_json::Value = serde_json::from_str(&s).unwrap();
+    assert!(v.get("ui").is_some() && v["ui"]["theme"] == "dark", "json show 丢失 ui: {s}");
+    assert_eq!(v["notify"]["wxpusher"]["app_token"], "***");
+    assert!(!s.contains("LOCAL-TOKEN-XYZ"), "json show 泄漏凭据: {s}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn t8b_config_set_rejects_bad_type_and_unknown_section_without_write() {
+    let dir = temp_dir("t8b-set-validate");
+    let cfg = dir.join("config.yaml");
+    std::fs::write(&cfg, MAIN_CFG).unwrap();
+    std::fs::write(dir.join("config.local.yaml"), "gallery:\n  port: 8765\n").unwrap();
+    let cfg_s = cfg.to_str().unwrap();
+    // 坏类型值拒绝且文件内容不变
+    let before = std::fs::read_to_string(dir.join("config.local.yaml")).unwrap();
+    let o = run(&["--config", cfg_s, "config", "set", "monitor.heartbeat_interval_seconds=abc"]);
+    assert!(!o.status.success(), "坏类型值必须拒绝: {}", stdout(&o));
+    let err = stderr(&o);
+    assert!(err.contains("heartbeat_interval_seconds"), "{err}");
+    assert_eq!(
+        std::fs::read_to_string(dir.join("config.local.yaml")).unwrap(),
+        before,
+        "校验失败不得落盘"
+    );
+    // 未知顶层段拒绝
+    let o = run(&["--config", cfg_s, "config", "set", "not_a_section.foo=1"]);
+    assert!(!o.status.success());
+    assert!(stderr(&o).contains("not_a_section"), "{}", stderr(&o));
+    assert_eq!(
+        std::fs::read_to_string(dir.join("config.local.yaml")).unwrap(),
+        before,
+        "未知段不得落盘"
+    );
+    // 合法值仍可通过（回归）
+    let o = run(&["--config", cfg_s, "config", "set", "gallery.port=8899"]);
+    assert!(o.status.success(), "{}{}", stdout(&o), stderr(&o));
+    let s = std::fs::read_to_string(dir.join("config.local.yaml")).unwrap();
+    assert!(s.contains("8899"), "{s}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+

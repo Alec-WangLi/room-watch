@@ -42,6 +42,7 @@ pub struct UpdateInfo {
     pub asset_name: String,
     pub asset_size: u64,
     pub asset_url: String,
+    pub sha256: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -116,27 +117,23 @@ pub fn is_newer(latest: &str, current: &str) -> bool {
     }
 }
 
-/// 从 GitHub release assets 里挑安装包：优先 `room-watch-<ver>-setup.exe`，否则任一 `-setup.exe`。
+/// 从 GitHub release assets 里只挑精确版本安装包 `room-watch-<ver>-setup.exe`；找不到返回 None，绝不退选其它版本。
 pub fn pick_setup_asset(assets: &[serde_json::Value], version: &str) -> Option<AssetPick> {
-    let mut fallback: Option<AssetPick> = None;
     let v = version.trim().trim_start_matches(['v', 'V']);
     let exact = format!("room-watch-{v}-setup.exe");
     for a in assets {
-        let name = a.get("name").and_then(|x| x.as_str()).unwrap_or("").to_string();
-        let url = a.get("browser_download_url").and_then(|x| x.as_str()).unwrap_or("").to_string();
-        let size = a.get("size").and_then(|x| x.as_u64()).unwrap_or(0);
-        if name.is_empty() || url.is_empty() || !name.ends_with("-setup.exe") {
+        let name = a.get("name").and_then(|x| x.as_str()).unwrap_or("");
+        if name != exact {
             continue;
         }
-        let pick = AssetPick { name, url, size };
-        if pick.name == exact {
-            return Some(pick);
+        let url = a.get("browser_download_url").and_then(|x| x.as_str()).unwrap_or("").to_string();
+        let size = a.get("size").and_then(|x| x.as_u64()).unwrap_or(0);
+        if url.is_empty() {
+            continue;
         }
-        if fallback.is_none() {
-            fallback = Some(pick);
-        }
+        return Some(AssetPick { name: name.to_string(), url, size });
     }
-    fallback
+    None
 }
 
 /// GitHub API 请求头（User-Agent 必填）。
@@ -301,7 +298,23 @@ pub fn parse_release_json(v: &serde_json::Value, current_version: &str) -> Resul
     let tag = tag.ok_or_else(|| "发布信息缺少 tag_name".to_string())?;
     let latest_version = tag.trim_start_matches(['v', 'V']).to_string();
     let assets = obj.get("assets").and_then(|a| a.as_array()).cloned().unwrap_or_default();
+    let has_update = is_newer(&latest_version, current_version);
     let pick = pick_setup_asset(&assets, &latest_version);
+    let (asset_name, asset_size, asset_url, sha256) = match (has_update, pick) {
+        (true, None) => {
+            return Err(format!(
+                "Release 缺少精确版本安装包 room-watch-{latest_version}-setup.exe，已拒绝更新（不再退选其它版本安装包）"
+            ));
+        }
+        (_, Some(p)) => {
+            let asset_val = assets
+                .iter()
+                .find(|a| a.get("name").and_then(|x| x.as_str()) == Some(p.name.as_str()));
+            let sha256 = asset_val.and_then(extract_sha256_digest);
+            (p.name, p.size, p.url, sha256)
+        }
+        (false, None) => (String::new(), 0, String::new(), None),
+    };
     let notes = crate::truncate_chars(
         obj.get("body").and_then(|x| x.as_str()).unwrap_or("").trim(),
         NOTES_MAX_CHARS,
@@ -309,7 +322,7 @@ pub fn parse_release_json(v: &serde_json::Value, current_version: &str) -> Resul
     Ok(UpdateInfo {
         current_version: current_version.trim().to_string(),
         latest_version: latest_version.clone(),
-        has_update: is_newer(&latest_version, current_version),
+        has_update,
         release_name: obj
             .get("name")
             .and_then(|x| x.as_str())
@@ -319,9 +332,10 @@ pub fn parse_release_json(v: &serde_json::Value, current_version: &str) -> Resul
         notes,
         published_at: obj.get("published_at").and_then(|x| x.as_str()).unwrap_or("").to_string(),
         html_url: obj.get("html_url").and_then(|x| x.as_str()).unwrap_or("").to_string(),
-        asset_name: pick.as_ref().map(|p| p.name.clone()).unwrap_or_default(),
-        asset_size: pick.as_ref().map(|p| p.size).unwrap_or(0),
-        asset_url: pick.as_ref().map(|p| p.url.clone()).unwrap_or_default(),
+        asset_name,
+        asset_size,
+        asset_url,
+        sha256,
     })
 }
 
@@ -445,6 +459,7 @@ pub fn parse_atom_feed(xml: &str, current_version: &str) -> Result<UpdateInfo, S
             asset_size: 0,
             asset_url,
             latest_version,
+            sha256: None,
         });
     }
     Err("发布源未包含可用版本".into())
@@ -506,7 +521,7 @@ pub fn check_update_blocking(current_version: &str) -> Result<UpdateInfo, String
     })
 }
 
-/// 下载线程主体：校验 → 占用进度 → HTTP 流式下载到 `.part` → rename；任何失败置 error。
+/// 下载线程主体（兼容旧签名包装）：未提供 expected_sha256 时下载完成后拉取 `<asset_url>.sha256` 校验。
 pub fn run_download_blocking(
     progress: &SharedProgress,
     root: &Path,
@@ -515,7 +530,51 @@ pub fn run_download_blocking(
     version: &str,
     on_progress: impl Fn(&UpdateProgress),
 ) -> Result<(), String> {
+    run_download_blocking_with_sha256(progress, root, asset_url, asset_name, version, None, on_progress)
+}
+
+/// 拉取 `<asset_url>.sha256`（短超时 agent；严格限制官方 Release 前缀与 4096 字节读取上限）。
+fn fetch_expected_sha256_sidecar(asset_url: &str, asset_name: &str) -> Result<String, String> {
+    let sha_url = format!("{}.sha256", asset_url.trim());
+    if !sha_url.starts_with(RELEASE_DOWNLOAD_PREFIX)
+        || sha_url.chars().any(|c| c.is_control() || c.is_whitespace())
+        || sha_url[RELEASE_DOWNLOAD_PREFIX.len()..].contains("..")
+    {
+        return Err("SHA-256 校验文件地址不合法（只允许本仓库 GitHub Releases 下载前缀）".into());
+    }
+    let ag = agent(Some(Duration::from_secs(30)), Some(Duration::from_secs(10)));
+    let mut resp = ag.get(&sha_url).call().map_err(|e| format!("获取 SHA-256 校验文件失败（网络错误）：{e}"))?;
+    let status = resp.status().as_u16();
+    if !(200..300).contains(&status) {
+        return Err(format!(
+            "获取 SHA-256 校验文件失败（HTTP {status}）：Release 需包含 {asset_name}.sha256 资产，已拒绝安装未验哈希安装包"
+        ));
+    }
+    let mut buf: Vec<u8> = Vec::new();
+    {
+        let reader = resp.body_mut().as_reader();
+        let mut limited = reader.take(4096);
+        limited.read_to_end(&mut buf).map_err(|e| format!("读取 SHA-256 校验文件失败：{e}"))?;
+    }
+    let text = String::from_utf8(buf).map_err(|_| "SHA-256 校验文件不是有效 UTF-8".to_string())?;
+    parse_sha256_text(&text, asset_name).map_err(|e| format!("解析 SHA-256 校验文件失败：{e}"))
+}
+
+/// 带 SHA-256 校验的下载线程主体：写 `.part` 并核对 Content-Length 后强制验哈希，通过才 rename 并置 ready。
+pub fn run_download_blocking_with_sha256(
+    progress: &SharedProgress,
+    root: &Path,
+    asset_url: &str,
+    asset_name: &str,
+    version: &str,
+    expected_sha256: Option<&str>,
+    on_progress: impl Fn(&UpdateProgress),
+) -> Result<(), String> {
     validate_download_request(asset_url, asset_name)?;
+    let expected_pre = match expected_sha256 {
+        Some(raw) => Some(normalize_expected_sha256(raw)?),
+        None => None,
+    };
     let name = asset_name.trim();
     let final_path = update_file_path(root, name);
     let part = final_path.with_extension("exe.part");
@@ -537,7 +596,11 @@ pub fn run_download_blocking(
         if declared > 0 && n != declared {
             return Err(format!("下载不完整（{n}/{declared} 字节）"));
         }
-        finalize_download(&part, &final_path, progress)?;
+        let hex = match &expected_pre {
+            Some(h) => h.clone(),
+            None => fetch_expected_sha256_sidecar(asset_url, name)?,
+        };
+        verify_part_before_finalize(&part, &final_path, &hex, progress)?;
         Ok(())
     });
     if let Err(e) = &result {
@@ -552,7 +615,7 @@ pub fn run_download_blocking(
     result
 }
 
-/// 安装前置校验 + 写 marker + 启动安装器（不等待退出；退出由调用方延迟执行）。
+/// 安装前置校验（含便携禁装）+ 写 marker + 启动安装器（不等待退出；进程退出与重启由 NSIS 控制）。
 pub fn install_update_impl(state: &AppState) -> Result<(), String> {
     let (status, path) = {
         let p = state.update_progress.lock().map_err(|_| "进度状态锁损坏".to_string())?;
@@ -568,9 +631,16 @@ pub fn install_update_impl(state: &AppState) -> Result<(), String> {
     if !exe.is_file() {
         return Err(format!("安装包文件不存在：{}", exe.display()));
     }
+    if !is_installed_layout(&state.tool_dir) {
+        return Err("当前为绿色便携版（缺少 installed.flag），不支持一键安装器更新；请下载新版 zip 手动解压覆盖".into());
+    }
+    let nsis_args = build_nsis_update_args(&state.root)?;
     write_relaunch_marker(&state.root, &state.version)?;
     let mut cmd = Command::new(&exe);
-    cmd.arg("/S").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    for a in nsis_args {
+        cmd.arg(a);
+    }
+    cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -614,7 +684,7 @@ mod tests {
     }
 
     #[test]
-    fn pick_setup_asset_prefers_exact_version_then_any_setup() {
+    fn pick_setup_asset_only_matches_exact_version() {
         let assets = vec![
             asset("room-watch-0.2.5-setup.exe", "https://example.com/a.exe", 10),
             asset("room-watch-0.2.4-setup.exe", "https://example.com/b.exe", 20),
@@ -624,8 +694,8 @@ mod tests {
         assert_eq!(exact.name, "room-watch-0.2.4-setup.exe");
         assert_eq!(exact.url, "https://example.com/b.exe");
         assert_eq!(exact.size, 20);
-        let any = pick_setup_asset(&assets, "0.9.9").expect("fallback");
-        assert_eq!(any.name, "room-watch-0.2.5-setup.exe");
+        assert!(pick_setup_asset(&assets, "v0.2.4").is_some());
+        assert!(pick_setup_asset(&assets, "0.9.9").is_none());
         assert!(pick_setup_asset(&[asset("notes.txt", "https://example.com/n", 1)], "0.2.4").is_none());
         assert!(pick_setup_asset(&[], "0.2.4").is_none());
     }
@@ -735,16 +805,19 @@ mod tests {
         assert_eq!(info.asset_name, "room-watch-0.2.4-setup.exe");
         assert_eq!(info.asset_size, 12345678);
         assert!(info.asset_url.contains("/v0.2.4/room-watch-0.2.4-setup.exe"));
+        assert_eq!(info.sha256, None);
         // 已是最新
         let same = parse_release_json(&body, "0.2.4").unwrap();
         assert!(!same.has_update);
-        // 无 setup 资产不炸
+        // 有更新但缺精确 setup 资产 → 明确 Err；已是最新时缺资产仍可返回 has_update=false
         let no_asset = serde_json::json!({"tag_name": "v0.2.9", "assets": []});
-        let info2 = parse_release_json(&no_asset, "0.2.3").unwrap();
-        assert!(info2.has_update);
-        assert_eq!(info2.asset_name, "");
+        assert!(parse_release_json(&no_asset, "0.2.3").is_err());
+        let same_no_asset = parse_release_json(&no_asset, "0.2.9").unwrap();
+        assert!(!same_no_asset.has_update);
         // notes 截断
-        let long = serde_json::json!({"tag_name": "v0.2.9", "body": "x".repeat(9000), "assets": []});
+        let long = serde_json::json!({"tag_name": "v0.2.9", "body": "x".repeat(9000), "assets": [
+            {"name": "room-watch-0.2.9-setup.exe", "browser_download_url": "https://github.com/Alec-WangLi/room-watch/releases/download/v0.2.9/room-watch-0.2.9-setup.exe", "size": 10}
+        ]});
         let info3 = parse_release_json(&long, "0.2.3").unwrap();
         assert!(info3.notes.chars().count() <= 4001, "{}", info3.notes.chars().count());
         // 非对象 / 缺 tag_name
@@ -794,6 +867,7 @@ mod tests {
         assert_eq!(info.asset_url, "https://github.com/Alec-WangLi/room-watch/releases/download/v0.3.0/room-watch-0.3.0-setup.exe");
         assert_eq!(info.html_url, "https://github.com/Alec-WangLi/room-watch/releases/tag/v0.3.0");
         assert_eq!(info.published_at, "2026-12-27T00:00:00Z");
+        assert_eq!(info.sha256, None);
         assert!(info.notes.contains("本次更新") && info.notes.contains("条目A") && info.notes.contains("& 说明"), "{}", info.notes);
         assert!(!info.notes.contains("<"), "{}", info.notes);
         let same = parse_atom_feed(xml, "0.3.0").unwrap();
@@ -810,5 +884,351 @@ mod tests {
         let info = parse_atom_feed(xml, "0.2.6").unwrap();
         assert_eq!(info.latest_version, "0.2.7");
         assert_eq!(info.html_url, "https://github.com/Alec-WangLi/room-watch/releases/tag/v0.2.7");
+    }
+}
+
+// ---------------------------------------------------------------- T7 SHA-256 / layout / NSIS helpers
+
+/// 从 GitHub API 资产 JSON 的 `"digest": "sha256:<64hex>"` 提取小写 hex；非法或缺失返回 None。
+pub fn extract_sha256_digest(value: &serde_json::Value) -> Option<String> {
+    let s = value.get("digest")?.as_str()?.trim();
+    let prefix = s.get(..7)?;
+    if !prefix.eq_ignore_ascii_case("sha256:") {
+        return None;
+    }
+    let hex = s.get(7..)?;
+    if hex.len() != 64 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    Some(hex.to_ascii_lowercase())
+}
+
+/// 校验并归一可选 SHA-256 字符串（允许可选 `sha256:` 前缀，要求恰好 64 位 hex），返回小写 hex。
+pub fn normalize_expected_sha256(input: &str) -> Result<String, String> {
+    let t = input.trim();
+    let hex = match t.get(..7).filter(|p| p.eq_ignore_ascii_case("sha256:")) {
+        Some(_) => t[7..].trim(),
+        None => t,
+    };
+    if hex.len() != 64 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(format!("SHA-256 哈希格式不合法（需 64 位十六进制）：{input}"));
+    }
+    Ok(hex.to_ascii_lowercase())
+}
+
+/// 解析 `.sha256` 校验文件文本：支持 `<64hex>  <name>`、`<64hex> *<name>` 与单空格分隔；去 BOM；
+/// 若有文件名列（取 basename）必须等于 expected_name；空/多行冲突/长度或格式不对均 Err。
+pub fn parse_sha256_text(text: &str, expected_name: &str) -> Result<String, String> {
+    let body = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let lines: Vec<&str> = body.lines().map(|l| l.trim()).filter(|l| !l.is_empty()).collect();
+    if lines.len() != 1 {
+        return Err(format!("SHA-256 校验文件应恰好有 1 行非空内容，实际 {} 行", lines.len()));
+    }
+    let line = lines[0];
+    let split_idx = line.find(|c: char| c.is_whitespace()).unwrap_or(line.len());
+    let hex_raw = &line[..split_idx];
+    if hex_raw.len() != 64 || !hex_raw.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("SHA-256 校验文件哈希列须为 64 位十六进制".into());
+    }
+    let mut rest = line[split_idx..].trim_start();
+    if let Some(stripped) = rest.strip_prefix('*') {
+        rest = stripped.trim_start();
+    }
+    let name_part = rest.trim().trim_matches('"');
+    if !name_part.is_empty() {
+        let base = name_part.rsplit(['/', '\\']).next().unwrap_or(name_part);
+        if base != expected_name {
+            return Err(format!("校验文件对应文件名 {base} 与待安装包 {expected_name} 不一致，拒绝安装"));
+        }
+    }
+    Ok(hex_raw.to_ascii_lowercase())
+}
+
+/// 流式计算文件 SHA-256，返回 64 位小写 hex。
+pub fn sha256_file_hex(path: &Path) -> Result<String, String> {
+    use sha2::{Digest, Sha256};
+    use std::fmt::Write as _;
+    let mut file = fs::File::open(path).map_err(|e| format!("打开待校验文件失败 {}：{e}", path.display()))?;
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; CHUNK_SIZE];
+    loop {
+        let n = file.read(&mut buf).map_err(|e| format!("读取待校验文件失败 {}：{e}", path.display()))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    let digest = hasher.finalize();
+    let mut out = String::with_capacity(64);
+    for b in digest {
+        let _ = write!(out, "{b:02x}");
+    }
+    Ok(out)
+}
+
+/// 校验文件 SHA-256 与期望 hex（大小写不敏感）一致。
+pub fn verify_sha256_file(path: &Path, expected_hex: &str) -> Result<(), String> {
+    let expected = normalize_expected_sha256(expected_hex)?;
+    let actual = sha256_file_hex(path)?;
+    if actual != expected {
+        return Err(format!("安装包 SHA-256 哈希校验不一致（期望 {expected}，实际 {actual}），已拒绝安装"));
+    }
+    Ok(())
+}
+
+/// 安装前/改名前校验 `.part`：失败删除该 `.part`、进度置 error，绝不 rename；通过才 finalize_download。
+pub fn verify_part_before_finalize(
+    part: &Path,
+    final_path: &Path,
+    expected_hex: &str,
+    progress: &SharedProgress,
+) -> Result<(), String> {
+    match verify_sha256_file(part, expected_hex) {
+        Ok(()) => finalize_download(part, final_path, progress),
+        Err(e) => {
+            let _ = fs::remove_file(part);
+            fail_download(progress, &e);
+            Err(e)
+        }
+    }
+}
+
+/// 是否安装版程序布局：程序安装目录 `tool_dir` 下存在 `installed.flag`（不是数据根 `state.root`）。
+pub fn is_installed_layout(tool_dir: &Path) -> bool {
+    tool_dir.join("installed.flag").is_file()
+}
+
+/// 构造 NSIS 静默更新参数：保留自定义数据根，恢复期望监控与 marker 重启 UI。
+pub fn build_nsis_update_args(root: &Path) -> Result<Vec<String>, String> {
+    if root.as_os_str().is_empty() {
+        return Err("数据根目录为空，无法构造安装参数".into());
+    }
+    let raw_s = root.to_string_lossy();
+    if raw_s.chars().any(|c| matches!(c, '"' | '\0' | '\r' | '\n')) {
+        return Err(format!("数据根目录含非法字符（引号/换行/NUL）：{raw_s}"));
+    }
+    let abs = if root.is_absolute() {
+        root.to_path_buf()
+    } else {
+        std::env::current_dir().map_err(|e| format!("获取当前目录失败：{e}"))?.join(root)
+    };
+    let lex = crate::normalize_lexical(&abs).ok_or_else(|| "数据根目录词法规范化失败".to_string())?;
+    let mut norm = lex.to_string_lossy().replace('/', "\\");
+    if norm.chars().any(|c| matches!(c, '"' | '\0' | '\r' | '\n')) {
+        return Err("规范化后的数据根目录含非法字符".into());
+    }
+    while norm.len() > 1 && (norm.ends_with('\\') || norm.ends_with('/')) {
+        let drive_root = norm.len() == 3 && norm.as_bytes().get(1) == Some(&b':');
+        let trimmed = norm.trim_end_matches(['\\', '/']);
+        let unc_share_root = trimmed.starts_with("\\\\") && trimmed.matches('\\').count() == 2;
+        if drive_root || unc_share_root {
+            break;
+        }
+        norm.pop();
+    }
+    Ok(vec![
+        "/S".into(),
+        format!("/RWDATAROOT={norm}"),
+        "/RWREL=1".into(),
+        "/RWINSTALLED=1".into(),
+    ])
+}
+
+#[cfg(test)]
+mod t7_tests {
+    use super::*;
+    use std::fs;
+
+    fn tmp_dir(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("rw-t7-upd-{tag}-{}-{}", std::process::id(), crate::now_ms()));
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn release_json_digest_extraction_and_missing_exact_asset() {
+        let hex = "aB".repeat(32);
+        let lower = "ab".repeat(32);
+        let v: serde_json::Value = serde_json::from_str(&format!(r#"{{
+            "tag_name": "v0.3.0",
+            "assets": [
+                {{"name": "room-watch-0.2.9-setup.exe", "browser_download_url": "https://github.com/Alec-WangLi/room-watch/releases/download/v0.3.0/room-watch-0.2.9-setup.exe", "size": 111}},
+                {{"name": "room-watch-0.3.0-setup.exe", "browser_download_url": "https://github.com/Alec-WangLi/room-watch/releases/download/v0.3.0/room-watch-0.3.0-setup.exe", "size": 222, "digest": "sha256:{hex}"}}
+            ]
+        }}"#)).unwrap();
+        let info = parse_release_json(&v, "0.2.10").unwrap();
+        assert!(info.has_update);
+        assert_eq!(info.asset_name, "room-watch-0.3.0-setup.exe");
+        assert_eq!(info.sha256.as_deref(), Some(lower.as_str()));
+
+        for bad_digest in ["sha256:xyz", "md5:0123456789abcdef", "", "0123456789abcdef"] {
+            assert_eq!(extract_sha256_digest(&serde_json::json!({"digest": bad_digest})), None, "{bad_digest}");
+        }
+        assert_eq!(extract_sha256_digest(&serde_json::json!({"digest": format!("SHA256:{hex}")})), Some(lower.clone()));
+        assert_eq!(extract_sha256_digest(&serde_json::json!({})), None);
+
+        let no_digest: serde_json::Value = serde_json::json!({"tag_name": "v0.3.1", "assets": [
+            {"name": "room-watch-0.3.1-setup.exe", "browser_download_url": "https://github.com/Alec-WangLi/room-watch/releases/download/v0.3.1/room-watch-0.3.1-setup.exe", "size": 5}
+        ]});
+        let ni = parse_release_json(&no_digest, "0.2.10").unwrap();
+        assert!(ni.has_update && ni.sha256.is_none());
+
+        let wrong_only: serde_json::Value = serde_json::json!({"tag_name": "v0.3.2", "assets": [
+            {"name": "room-watch-0.3.0-setup.exe", "browser_download_url": "https://github.com/Alec-WangLi/room-watch/releases/download/v0.3.2/room-watch-0.3.0-setup.exe", "size": 5}
+        ]});
+        let err = parse_release_json(&wrong_only, "0.2.10").unwrap_err();
+        assert!(err.contains("精确版本安装包") || err.contains("room-watch-0.3.2-setup.exe"), "{err}");
+    }
+
+    #[test]
+    fn parse_sha256_text_formats_and_rejections() {
+        let hex = "0123456789abcdef".repeat(4);
+        let upper = hex.to_uppercase();
+        let name = "room-watch-0.3.0-setup.exe";
+        for s in [
+            format!("{hex}  {name}\n"),
+            format!("{hex} *{name}\n"),
+            format!("{hex} {name}"),
+            format!("\u{feff}{upper}  D:/downloads/{name}\n"),
+            format!("{hex}  sub\\dir\\{name}"),
+            format!("{hex}"),
+        ] {
+            assert_eq!(parse_sha256_text(&s, name).unwrap(), hex, "input={s:?}");
+        }
+        for bad in [
+            "".to_string(),
+            "   \n\r\n".to_string(),
+            format!("{hex}  other-setup.exe"),
+            format!("{}  {name}", &hex[..63]),
+            format!("{hex}0  {name}"),
+            format!("z{}", &hex[1..]),
+            format!("{hex}  {name}\n{hex}  {name}\n"),
+            format!("{}  {name}\n{}  {name}\n", hex, "f".repeat(64)),
+        ] {
+            assert!(parse_sha256_text(&bad, name).is_err(), "should reject {bad:?}");
+        }
+    }
+
+    #[test]
+    fn normalize_expected_sha256_rules() {
+        let hex = "AB".repeat(32);
+        assert_eq!(normalize_expected_sha256(&hex).unwrap(), "ab".repeat(32));
+        assert_eq!(normalize_expected_sha256(&format!("  sha256:{}  ", "ab".repeat(32))).unwrap(), "ab".repeat(32));
+        for bad in ["", "abcd", &"a".repeat(63), &"a".repeat(65), "sha256:zzzz", "sha256:"] {
+            assert!(normalize_expected_sha256(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn sha256_file_vectors_and_verify_mismatch() {
+        let d = tmp_dir("hash");
+        let p = d.join("f.bin");
+        fs::write(&p, b"").unwrap();
+        assert_eq!(sha256_file_hex(&p).unwrap(), "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+        assert!(verify_sha256_file(&p, &"E3B0C44298FC1C149AFBF4C8996FB92427AE41E4649B934CA495991B7852B855").is_ok());
+        fs::write(&p, b"abc").unwrap();
+        let abc = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        assert_eq!(sha256_file_hex(&p).unwrap(), abc);
+        assert!(verify_sha256_file(&p, abc).is_ok());
+        assert!(verify_sha256_file(&p, "bad").is_err());
+        fs::write(&p, b"abd").unwrap();
+        let err = verify_sha256_file(&p, abc).unwrap_err();
+        assert!(err.contains("SHA-256") || err.contains("sha256") || err.contains("哈希"), "{err}");
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn verify_part_before_finalize_never_promotes_bad_hash() {
+        let d = tmp_dir("part");
+        let part = d.join("x-setup.exe.part");
+        let fin = d.join("x-setup.exe");
+        let progress = new_progress();
+        begin_download(&progress, "0.3.0", 3).unwrap();
+        fs::write(&part, b"abc").unwrap();
+        let wrong = "0".repeat(64);
+        let _err = verify_part_before_finalize(&part, &fin, &wrong, &progress).unwrap_err();
+        assert!(!part.exists(), "校验失败必须删除 .part");
+        assert!(!fin.exists(), "校验失败绝不可 rename 正式文件");
+        {
+            let p = progress.lock().unwrap();
+            assert_eq!(p.status, "error");
+            assert!(p.error.is_some());
+        }
+
+        begin_download(&progress, "0.3.0", 3).unwrap();
+        fs::write(&part, b"abc").unwrap();
+        verify_part_before_finalize(&part, &fin, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad", &progress).unwrap();
+        assert!(fin.is_file() && !part.exists());
+        assert_eq!(progress.lock().unwrap().status, "ready");
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn portable_layout_detect_and_install_rejected() {
+        let d = tmp_dir("portable");
+        let tool = d.join("tool_dir");
+        fs::create_dir_all(&tool).unwrap();
+        assert!(!is_installed_layout(&tool));
+        fs::write(tool.join("installed.flag"), b"installed=1").unwrap();
+        assert!(is_installed_layout(&tool));
+        fs::remove_file(tool.join("installed.flag")).unwrap();
+
+        let dummy = d.join("room-watch-0.9.9-setup.exe");
+        fs::write(&dummy, b"definitely-not-a-pe-binary").unwrap();
+        let st = AppState::new(d.clone()).with_tool_dir(tool.clone());
+        {
+            let mut p = st.update_progress.lock().unwrap();
+            p.status = "ready".into();
+            p.path = dummy.to_string_lossy().to_string();
+        }
+        let err = install_update_impl(&st).unwrap_err();
+        assert!(err.contains("绿色便携版") && err.contains("installed.flag"), "{err}");
+        assert!(!relaunch_marker_path(&d).exists(), "便携拒绝时不可写 marker");
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn build_nsis_update_args_normalizes_and_rejects_quotes() {
+        let args = build_nsis_update_args(Path::new("D:\\a b\\中文\\")).unwrap();
+        assert_eq!(args, vec!["/S".to_string(), "/RWDATAROOT=D:\\a b\\中文".to_string(), "/RWREL=1".to_string(), "/RWINSTALLED=1".to_string()]);
+        let drive = build_nsis_update_args(Path::new("D:\\")).unwrap();
+        assert_eq!(drive[1], "/RWDATAROOT=D:\\");
+        let fwd = build_nsis_update_args(Path::new("D:/root/sub/")).unwrap();
+        assert_eq!(fwd[1], "/RWDATAROOT=D:\\root\\sub");
+        for bad in ["D:\\a\"b", "D:\\a\rb", "D:\\a\nb", "D:\\a\0b"] {
+            assert!(build_nsis_update_args(Path::new(bad)).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn nsis_static_contract_and_bom_crlf() {
+        let raw = include_bytes!("../../scripts/installer/room-watch.nsi");
+        assert!(raw.starts_with(&[0xEF, 0xBB, 0xBF]), "NSI 必须带 UTF-8 BOM");
+        let body = std::str::from_utf8(&raw[3..]).unwrap();
+        assert!(!body.replace("\r\n", "").contains('\n'), "NSI 行尾应为 CRLF");
+        for needle in [
+            "FileFunc.nsh",
+            "/RWDATAROOT=",
+            "$RW_DATA_ROOT\\var\\state\\update_relaunch",
+            "--root \"$RW_DATA_ROOT\"",
+            ".onInstFailed",
+        ] {
+            assert!(body.contains(needle), "NSI 缺少 {needle}");
+        }
+        assert!(!body.contains("start --if-desired --root \"$LOCALAPPDATA\\room-watch\""), "NSI 不应再硬编码默认 root 恢复监控");
+    }
+
+    #[test]
+    fn nsis_rwdataroot_fallback_offsets_match_literal_len() {
+        let raw = include_bytes!("../../scripts/installer/room-watch.nsi");
+        assert!(raw.starts_with(&[0xEF, 0xBB, 0xBF]));
+        let body = std::str::from_utf8(&raw[3..]).unwrap();
+        assert_eq!("\"/RWDATAROOT=".len(), 13);
+        for good in ["IntOp $3 $3 - 13", "StrCpy $5 $0 13 $4", "IntOp $6 $4 + 13"] {
+            assert!(body.contains(good), "NSI fallback 缺少正确偏移常量: {good}");
+        }
+        for bad in ["IntOp $3 $3 - 14", "StrCpy $5 $0 14 $4", "IntOp $6 $4 + 14"] {
+            assert!(!body.contains(bad), "NSI fallback 仍残留 off-by-one 常量: {bad}");
+        }
     }
 }

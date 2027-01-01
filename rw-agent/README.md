@@ -6,7 +6,7 @@ room-watch 监控主干：把 `rw-media`（采集/门控/YOLO/抓拍/录像）+ 
 
 | 文件 | 职责 |
 |---|---|
-| `src/pipeline.rs` | 可单测核心：抓拍（`snapshot_path`+`write_jpeg`）→ 录像触发（`Recorder::start`，mp4 与 jpg 同名）→ 人脸识别（`FrameRecognizer` 注入，生产实现 `VisionRecognizer` 走 `OnnxVision::analyze_roi`）→ `MultiFrameAggregator` + `TemplateStore::decide` + 阈值 high/low → 陌生人 `StrangerIndex::observe` → `rw_core::policy::compose_enter` → 事件入库 + outbox 扇出（`dry_run` 只写事件） |
+| `src/pipeline.rs` | 可单测核心：抓拍（`snapshot_path`+`write_jpeg`）→ 录像触发（`Recorder::start`，mp4 与 jpg 同名）→ 人脸识别（`FrameRecognizer` 注入，生产实现 `VisionRecognizer` 走 `OnnxVision::analyze_roi`）→ `MultiFrameAggregator` + `TemplateStore::decide` + 阈值 high/low → 陌生人 `StrangerIndex::observe` → `rw_core::policy::compose_enter` → 事件入库 + outbox 扇出（`dry_run` 时抓拍/录像/事件照常写，只是不入推送队列） |
 | `src/watcher.rs` | 主循环：采集（`open_source`）→ `MotionGate::should_infer`（`busy=is_busy(recording,last_detection_at,now,idle_grace_seconds)`）→ `YoloDetector::detect` → `TriggerTracker.observe` → pipeline；录像保留到「最近一次检测后 `hold_seconds`」或 `record.max_seconds` 强制收尾；设备源失败/超时按 `camera.reconnect_seconds`→`reconnect_max_seconds` 指数退避重连并 `gate.reset()`；outbox worker 线程（`due → build_channel(UreqTransport) → send → mark_result`，dry-run 不启动）；状态/日志/stop 处理 |
 | `src/guardian.rs` | 守护：spawn 同 exe `watch --foreground`；异常退出（非 graceful+0、未 paused、无 stop.request）按 `guardian.restart_delay_seconds` 指数退避重启（封顶 `max_backoff_seconds`）；历史追加 `guardian_history.jsonl`；`--once` 只拉起一次 |
 | `src/control.rs` | 手写参数解析 + `watch/guard/start/stop/status` 实现；pid 存活用 `OpenProcess`/`GetExitCodeProcess`（不引依赖） |
@@ -20,7 +20,7 @@ room-watch 监控主干：把 `rw-media`（采集/门控/YOLO/抓拍/录像）+ 
 - **模板库**：`identity.store`（可覆盖）否则 `<root>/data/identity/templates.json`（即 `rw-vision-cli enroll --store` 产物）；文件不存在 = 空库，所有人按陌生人聚类。
 - **陌生人提醒**：第 3 次（`vision.stranger.prompt_after_hits`）由 `StrangerIndex` 置 `prompt=true`；主事件文本追加问句，另落一条 `kind=stranger_mark_prompt` 事件；prompt 事件按 `cluster_id` 查重，同簇只落一次（dry-run 与真实入队同规则）。
 - **多渠道**：`rw_core::config::effective_channels`（`notify.channels` 回退 `notify.channel`，过滤 none/log）。单渠道用 `Outbox::insert_event_and_enqueue`；多渠道在同一事务里写一条事件 + 逐渠道 `enqueue_conn`（不会重复写事件；rw-core outbox 的 `dedup_key` 全局唯一，多渠道时追加 `@channel:<name>` 后缀避免渠道间互相吞）。
-- **dry-run**：只写事件（`EventStore::insert_event`）不入 outbox、不启动发送线程；`notify.channel: none` 同样只落事件。
+- **dry-run**：抓拍、录像、事件照常落盘/入库（与真实运行一致），只是不写 outbox、不启动发送线程（即不入推送队列、不外发）；`notify.channel: none` 同样只落事件。
 - **视频投递**：outbox payload 存 `video_path`，worker 发送时仅当 mp4 已存在才带上（刚入队时录像可能还在录，worker 可能只发文字；后续可改为收尾后再入队）。
 
 ## 文件约定（`--root DIR` 下）
@@ -73,4 +73,4 @@ cd "<repo>/rw" && cargo test && cargo build --release
 - **控制**：`start` / `stop`（会写 `paused`，UI 的「开始监控」需调 `start` 清除 paused）/ 重启；也可自身写 `stop.request`。状态显示：「继续监控」= 清 `paused`（或 `start`）。
 - **事件/相册**：`var/db/outbox.db` 的 `events` 表（`snapshot_path`、`video_path` 成对同名）；`data/captures/<日期>/`。
 - **人物/聚类**：`var/db/vision.db`（rw-vision `StrangerIndex`）；`stranger_mark_prompt` 事件（`cluster_id`）触发「标记身份」UI；`rw-vision-cli enroll` 写 `data/identity/templates.json`。
-- **未做（P2d 候选）**：每日心跳/摘要推送、TTS 语音、自启注册、存储清理（`storage.*`）、outbox 过期清理、`blocked/ignored` 模板 UI 流程。
+- **已接入（P2d/T4/T6/T9 后）**：TTS 语音（rw-aux，按身份矩阵与 `voice_rules`）、自启注册（rw-aux）、存储清理（`storage.*`，rw-core retention）、外部心跳（`monitor.heartbeat_url`，留空显式关闭）。**仍未做**：outbox 按 `max_age_days`/`max_total_mb` 的定期清理（这两个键已确认零消费，0.2.10 起从默认模板移除）、每日摘要（digest）推送（相关键仅解析，无调度）。

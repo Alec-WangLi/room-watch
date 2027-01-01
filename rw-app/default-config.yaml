@@ -1,13 +1,14 @@
-# room-watch 默认配置（0.1.0 · 绿色版）
+# room-watch 默认配置（0.2.11 · 绿色版）
 # 首次运行若本目录下没有 config.yaml，会自动生成这份模板。
 # 模型路径均为相对数据根（= exe 所在目录）的路径：models/xxx.onnx。
 # 本机敏感值（企业微信 webhook、摄像头密码、心跳 URL 等）建议写入同目录
 # config.local.yaml（界面「保存设置」会自动写入该文件并深合并），升级时不必覆盖本文件。
+# 说明：本模板只保留真实生效的键；已确认无消费方的键已于 0.2.10 清理
+# （契约测试 rw-app/tests/config_leaf_keys_contract.rs 保证新键必须登记消费方）。
 
 camera:
   index: 0            # 摄像头编号；多摄像头时依次试 1、2…
-  source: null        # 留空用本机 index；网络摄像头写 rtsp://地址（带密码请放 config.local.yaml）
-  backend: dshow
+  source: null        # 留空用本机 index；支持 rtsp://网络摄像头与存在的本地视频文件路径（带密码请放 config.local.yaml）
   width: 1280
   height: 720
   fps: 10
@@ -25,67 +26,43 @@ gate:
   idle_grace_seconds: 4.0
 
 detector:
-  engine: auto
-  model: yolov8n.pt
   onnx_model: models/yolov8n.onnx   # 随包 YOLOv8n 人形检测模型
   threads: 2
   conf: 0.55
   iou: 0.45
   imgsz: 640
   trigger_frames: 3
-  capture_window: 8
   cooldown_seconds: 90
 
 snapshot:
   dir: data/captures
   keep_days: 30
   jpeg_quality: 90
-  draw_boxes: true
 
 record:
   enabled: true
-  codec: avc1
   pre_roll_seconds: 8
   pre_roll_jpeg_quality: 80
   pre_roll_max_mb: 128
-  min_seconds: 20
   idle_stop_seconds: 20
   max_seconds: 300
-  max_total_seconds: 1800
-  owner_at_computer: mute
   queue_size: 120
-  draw_boxes: false
   # 裸命令名：优先使用 exe 同目录的 ffmpeg.exe，找不到再走 PATH；也可写绝对路径
   ffmpeg: ffmpeg
   ffmpeg_encoder: auto   # auto = h264_mf → h264_nvenc → libx264
   join_timeout_seconds: 8
-  audio:
-    enabled: false
-    device: null
-    samplerate: 16000
-    channels: 1
-    keep_wav: false
-    ffmpeg: ffmpeg
-    merge_timeout_seconds: 60
-
-behavior:
-  skip_when_user_active: true
-  idle_threshold_seconds: 120
 
 heartbeat:
-  interval_minutes: 30
+  interval_minutes: 30   # 外部心跳间隔（分钟）；见 monitor.heartbeat_url
   stale_after_seconds: 120
 
 monitor:
-  heartbeat_url: ""
-  heartbeat_fail_url: ""
-  heartbeat_start_url: ""
-  heartbeat_interval_seconds: 300
+  heartbeat_url: ""          # 外部心跳 GET 地址；留空 = 显式关闭外部心跳并清除 heartbeat_last.json
+  heartbeat_fail_url: ""     # 已解析进配置但当前不发送（预留，无消费逻辑）
+  heartbeat_start_url: ""    # 已解析进配置但当前不发送（预留，无消费逻辑）
   heartbeat_timeout_seconds: 10
 
 storage:
-  database: var/db/events.db
-  status: var/state/status.json
   max_total_gb: 20
   min_free_gb: 3
   check_minutes: 10
@@ -93,28 +70,12 @@ storage:
   warn_days: 7
 
 outbox:
-  database: var/db/outbox.db
+  database: var/db/outbox.db   # 事件与推送队列表都在这个库（events 也存这里，无独立 events.db）
   media_dir: var/outbox
-  max_age_days: 7
-  max_total_mb: 2048
 
 guardian:
-  check_seconds: 60
-  stale_seconds: 300
-  stall_confirmations: 2
+  stall_confirmations: 2   # 连续 N 次确认心跳停滞才强杀重启（已生效）
   max_backoff_seconds: 900
-  watcher_log: var/logs/watcher.log
-  state: var/state/guardian_state.json
-  lock: var/state/guardian.lock
-  history: var/state/guardian_history.jsonl
-  desired_state: var/state/desired_state.json
-
-health:
-  path: var/state/status.json
-  exit_record: var/state/last_exit.json
-  fault_log: var/logs/watcher-fault.log
-  snapshot_seconds: 1
-  stall_seconds: 120
 
 notify:
   channel: wecom_bot
@@ -124,16 +85,13 @@ notify:
     app_token: ""
     uid: ""
     events: true
-    digest: true
   serverchan:
     sendkey: ""
     events: true
-    digest: true
   wecom_bot:
     webhook: ""        # 企业微信群机器人 Webhook；建议在界面设置里填（写入 config.local.yaml）
     send_video: true
     events: true
-    digest: true
     video:
       max_mb: 18
       width: 854
@@ -144,7 +102,6 @@ notify:
     timeout_seconds: 10
     max_image_mb: 1
     events: true
-    digest: true
 
 voice:
   enabled: true
@@ -156,33 +113,16 @@ voice:
   voice_contains: "Chinese"
   preprocess: false
   cache_dir: var/cache/voice
+  # 以下三键会被读取，但当前版本不生效：音量模式恒 off、不改系统音量（见 rw-aux/voice.rs）
   volume_mode: "off"
   ensure_system_volume: 0
   restore_system_volume: true
-  loudness:
-    target_peak_dbfs: -1.0
-    ceiling_dbfs: -0.5
-    trim: true
-    highpass_hz: 100
-    compress: true
-    threshold_dbfs: -24.0
-    ratio: 3.0
-    lookahead_ms: 20
-    smooth_ms: 15
-
-gallery:
-  host: 127.0.0.1
-  port: 8765
-  token: ""
+  # 身份默认语音（可在语音规则中按身份覆盖）：本人/访客/陌生人/旧熟人播报；
+  # 家人默认不播（仅显式 enabled:true 的匹配规则播）；拉黑/忽略不播。
 
 update:
-  enabled: false
-  repo: "Alec-WangLi/room-watch"
-  channel: stable
-  check_interval_hours: 24
-  allow_minor: false
-  allow_downgrade: false
-  require_checksum: true
+  enabled: false   # false = 关闭启动与每 6 小时的自动查更新；设置页手动「检查更新/下载安装」仍可用
+  # 更新仓库、检查间隔与校验行为由代码固定（Alec-WangLi/room-watch；下载强制 sha256 校验，不可关闭）。
 
 vision:
   models:

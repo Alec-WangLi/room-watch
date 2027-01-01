@@ -463,11 +463,272 @@ fn probe_video_size(ffmpeg: &str, file: &Path) -> Result<(usize, usize), String>
     Ok((w, h))
 }
 
-/// 解析采集源：`images:DIR` / `ffmpeg:FILE` / `device:N`（N 为视频设备索引）。
+// ---------- 流式源（RTSP / 本地循环视频，共用 PipeState） ----------
+
+#[derive(Debug, Clone)]
+pub enum StreamSourceMode {
+    Rtsp(String),
+    LoopFile(PathBuf),
+}
+
+pub struct FfmpegStreamSource {
+    pub ffmpeg: String,
+    pub mode: StreamSourceMode,
+    pub width: usize,
+    pub height: usize,
+    pub fps: usize,
+    pub open_timeout: Duration,
+    state: Option<PipeState>,
+    pending: Option<Frame>,
+}
+
+pub type LoopFileSource = FfmpegStreamSource;
+
+fn even_dim(v: usize) -> usize {
+    (v - (v % 2)).max(16)
+}
+
+impl FfmpegStreamSource {
+    pub fn rtsp(ffmpeg: &str, url: &str, width: usize, height: usize, fps: usize, open_timeout: Duration) -> Self {
+        Self {
+            ffmpeg: ffmpeg.to_string(),
+            mode: StreamSourceMode::Rtsp(url.to_string()),
+            width: even_dim(width),
+            height: even_dim(height),
+            fps: fps.max(1),
+            open_timeout,
+            state: None,
+            pending: None,
+        }
+    }
+
+    pub fn loop_file(ffmpeg: &str, path: PathBuf, width: usize, height: usize, fps: usize, open_timeout: Duration) -> Self {
+        Self {
+            ffmpeg: ffmpeg.to_string(),
+            mode: StreamSourceMode::LoopFile(path),
+            width: even_dim(width),
+            height: even_dim(height),
+            fps: fps.max(1),
+            open_timeout,
+            state: None,
+            pending: None,
+        }
+    }
+
+    fn describe(&self) -> String {
+        match &self.mode {
+            StreamSourceMode::Rtsp(url) => format!("RTSP 源 {}", redact_source_text(url)),
+            StreamSourceMode::LoopFile(p) => format!("循环本地视频 {}", p.display()),
+        }
+    }
+
+    fn args(&self) -> Vec<String> {
+        match &self.mode {
+            StreamSourceMode::Rtsp(url) => rtsp_ffmpeg_args(url, self.width, self.height, self.fps, self.open_timeout),
+            StreamSourceMode::LoopFile(p) => loop_file_ffmpeg_args(p, self.width, self.height, self.fps),
+        }
+    }
+}
+
+pub(crate) fn rtsp_ffmpeg_args(url: &str, w: usize, h: usize, fps: usize, open_timeout: Duration) -> Vec<String> {
+    let (w, h) = (even_dim(w), even_dim(h));
+    let rw_timeout_us = (open_timeout.as_micros().min(u64::MAX as u128) as u64).max(1_000_000);
+    let mut args: Vec<String> = vec![
+        "-hide_banner".into(),
+        "-loglevel".into(),
+        "error".into(),
+        "-nostdin".into(),
+        "-rtsp_transport".into(),
+        "tcp".into(),
+        "-rw_timeout".into(),
+        rw_timeout_us.to_string(),
+        "-analyzeduration".into(),
+        "1000000".into(),
+        "-probesize".into(),
+        "1000000".into(),
+        "-i".into(),
+        url.to_string(),
+        "-an".into(),
+        "-sn".into(),
+        "-dn".into(),
+        "-vf".into(),
+        format!("scale={w}:{h}"),
+        "-r".into(),
+        fps.max(1).to_string(),
+        "-f".into(),
+        "rawvideo".into(),
+        "-pix_fmt".into(),
+        "rgb24".into(),
+        "pipe:1".into(),
+    ];
+    args.shrink_to_fit();
+    args
+}
+
+pub(crate) fn loop_file_ffmpeg_args(path: &Path, w: usize, h: usize, fps: usize) -> Vec<String> {
+    let (w, h) = (even_dim(w), even_dim(h));
+    vec![
+        "-hide_banner".into(),
+        "-loglevel".into(),
+        "error".into(),
+        "-nostdin".into(),
+        "-stream_loop".into(),
+        "-1".into(),
+        "-i".into(),
+        path.to_string_lossy().to_string(),
+        "-an".into(),
+        "-sn".into(),
+        "-dn".into(),
+        "-vf".into(),
+        format!("scale={w}:{h}"),
+        "-r".into(),
+        fps.max(1).to_string(),
+        "-f".into(),
+        "rawvideo".into(),
+        "-pix_fmt".into(),
+        "rgb24".into(),
+        "pipe:1".into(),
+    ]
+}
+
+impl FrameSource for FfmpegStreamSource {
+    fn open(&mut self) -> Result<(), String> {
+        self.close();
+        let (w, h) = (self.width, self.height);
+        let args = self.args();
+        let state = spawn_ffmpeg_pipe(&self.ffmpeg, &args, w, h)?;
+        self.state = Some(state);
+        let first = self.state.as_mut().map(|st| st.next_frame(w, h, self.open_timeout));
+        match first {
+            Some(Ok(Some(frame))) => {
+                self.pending = Some(frame);
+                Ok(())
+            }
+            other => {
+                let stderr_tail = self
+                    .state
+                    .as_ref()
+                    .and_then(|st| st.stderr.lock().ok().map(|s| tail_chars(s.trim(), 400)))
+                    .unwrap_or_default();
+                let stderr_tail = redact_source_text(&stderr_tail);
+                let budget_ms = self.open_timeout.as_millis();
+                let reason = match other {
+                    Some(Ok(None)) => format!("{budget_ms}ms 内未取到首帧（超时或流结束）"),
+                    Some(Err(e)) => format!("首帧读取失败（{budget_ms}ms 预算内）: {}", redact_source_text(&e)),
+                    _ => format!("{budget_ms}ms 内未取到首帧"),
+                };
+                self.close();
+                Err(format!("{} 打开失败：{}；stderr 尾部: {}", self.describe(), reason, if stderr_tail.is_empty() { "（空）" } else { &stderr_tail }))
+            }
+        }
+    }
+
+    fn next_frame(&mut self, timeout: Duration) -> Result<Option<Frame>, String> {
+        if let Some(f) = self.pending.take() {
+            return Ok(Some(f));
+        }
+        let (w, h) = (self.width, self.height);
+        let Some(state) = self.state.as_mut() else {
+            return Err("流式源尚未打开或已关闭".to_string());
+        };
+        state.next_frame(w, h, timeout)
+    }
+
+    fn close(&mut self) {
+        self.state = None;
+        self.pending = None;
+    }
+}
+
+/// 在自由文本里掩码 URL userinfo 中的密码（`scheme://user:pass@host` → `scheme://user:***@host`）。
+pub fn redact_source_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(scheme_pos) = rest.find("://") {
+        out.push_str(&rest[..scheme_pos + 3]);
+        let after = &rest[scheme_pos + 3..];
+        let auth_end = after
+            .find(|c: char| c == '/' || c.is_whitespace() || c.is_control())
+            .unwrap_or(after.len());
+        let auth = &after[..auth_end];
+        if let Some(at) = auth.rfind('@') {
+            let userinfo = &auth[..at];
+            if let Some(colon) = userinfo.find(':') {
+                out.push_str(&userinfo[..colon]);
+                out.push_str(":***@");
+            } else {
+                out.push_str(userinfo);
+                out.push('@');
+            }
+            out.push_str(&after[at + 1..auth_end]);
+        } else {
+            out.push_str(&after[..auth_end]);
+        }
+        rest = &after[auth_end..];
+    }
+    out.push_str(rest);
+    out
+}
+
+fn is_video_file_ext(p: &Path) -> bool {
+    p.extension()
+        .and_then(|e| e.to_str())
+        .map(|e| matches!(e.to_ascii_lowercase().as_str(), "mp4" | "mkv" | "avi" | "mov" | "flv" | "wmv" | "ts" | "webm"))
+        .unwrap_or(false)
+}
+
+/// 判断是否为本地视频裸路径（在 `split_once(':')` 之前判，避免 Windows `C:` 盘符被当成 scheme）。
+fn is_local_video_spec(s: &str) -> bool {
+    if s.starts_with("images:") || s.starts_with("ffmpeg:") || s.starts_with("device:") {
+        return false;
+    }
+    if s.contains("://") {
+        return false;
+    }
+    // 仅允许无冒号或 Windows 盘符冒号（第 2 字符为 ':'），排除其它 scheme（如 foo:bar.mp4）
+    if let Some(colon) = s.find(':') {
+        if !(colon == 1 && s.as_bytes().first().map(|b| b.is_ascii_alphabetic()).unwrap_or(false)) {
+            return false;
+        }
+    }
+    is_video_file_ext(Path::new(s))
+}
+
+/// 解析采集源：`device:N` / `rtsp://...` / `images:DIR` / `ffmpeg:FILE` / 本地视频路径（循环播放）。
+/// RTSP 与本地视频路由只构造结构体，不 spawn 进程、不触网；`open()` 时才启动 ffmpeg。
 pub fn open_source(spec: &str, cfg: &MediaConfig) -> Result<Box<dyn FrameSource>, String> {
-    let (kind, rest) = spec
+    let s = spec.trim();
+    let supported = "支持格式：device:N、rtsp://...、images:DIR、ffmpeg:FILE、本地视频路径（.mp4/.mkv 等）";
+    if s.is_empty() {
+        return Err(format!("采集源不能为空；{supported}"));
+    }
+    if is_local_video_spec(s) {
+        return Ok(Box::new(FfmpegStreamSource::loop_file(
+            &cfg.record.ffmpeg,
+            PathBuf::from(s),
+            cfg.camera.width,
+            cfg.camera.height,
+            cfg.camera.fps,
+            Duration::from_millis(cfg.camera.open_timeout_ms.max(100)),
+        )));
+    }
+    if s.to_ascii_lowercase().starts_with("rtsp://") {
+        let rest = &s["rtsp://".len()..];
+        if rest.is_empty() || s.chars().any(|c| c == '\0' || c.is_control()) {
+            return Err(format!("无效的 rtsp:// 来源（地址为空或含控制字符）；{supported}"));
+        }
+        return Ok(Box::new(FfmpegStreamSource::rtsp(
+            &cfg.record.ffmpeg,
+            s,
+            cfg.camera.width,
+            cfg.camera.height,
+            cfg.camera.fps,
+            Duration::from_millis(cfg.camera.open_timeout_ms.max(100)),
+        )));
+    }
+    let (kind, rest) = s
         .split_once(':')
-        .ok_or_else(|| format!("无法识别的采集源（需要 images:DIR / ffmpeg:FILE / device:N）: {spec}"))?;
+        .ok_or_else(|| format!("无法识别的采集源（{supported}）: {}", redact_source_text(s)))?;
     match kind {
         "images" => Ok(Box::new(ImageDirSource::new(PathBuf::from(rest), cfg.camera.fps))),
         "ffmpeg" => Ok(Box::new(FfmpegFileSource::new(&cfg.record.ffmpeg, PathBuf::from(rest), cfg.camera.fps))),
@@ -486,7 +747,7 @@ pub fn open_source(spec: &str, cfg: &MediaConfig) -> Result<Box<dyn FrameSource>
                 cfg.camera.fps,
             )))
         }
-        other => Err(format!("不支持的采集源类型: {other}")),
+        other => Err(format!("不支持的采集源类型: {other}（{supported}）")),
     }
 }
 
@@ -513,5 +774,130 @@ mod tests {
         );
         assert_eq!(devices[2].kind, "audio");
         assert_eq!(devices[2].name, "麦克风 (EMEET SmartCam C60E 4K)");
+    }
+
+    #[test]
+    fn open_source_routes_rtsp_and_local_video_paths() {
+        let cfg = MediaConfig::default();
+        assert!(open_source("rtsp://127.0.0.1:8554/test", &cfg).is_ok(), "rtsp:// 应构造流式源而不报错");
+        assert!(open_source("  RTSP://127.0.0.1:8554/test  ", &cfg).is_ok(), "大小写与首尾空白应兼容");
+        assert!(open_source("rtsp://", &cfg).is_err(), "空 rtsp 地址应报错");
+        let dir = std::env::temp_dir().join(format!("rw-t3-capture-route-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mp4 = dir.join("dummy.mp4");
+        std::fs::write(&mp4, b"not real video").unwrap();
+        let spec = mp4.to_string_lossy().replace('\\', "/");
+        assert!(open_source(&spec, &cfg).is_ok(), "本地 .mp4 裸路径（含盘符）应路由到循环文件源");
+        assert!(open_source("C:\\videos\\missing-later.mp4", &cfg).is_ok(), "暂不存在的盘符 mp4 也应构造成功交给 open 报错");
+        assert!(open_source("ffmpeg:some.mp4", &cfg).is_ok(), "ffmpeg: 前缀保持原有限源分支");
+        assert!(open_source("", &cfg).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ffmpeg_stream_args_shape_and_even_dimensions() {
+        let args = rtsp_ffmpeg_args("rtsp://user:pw@127.0.0.1:554/s", 321, 241, 7, Duration::from_millis(2500));
+        let pos = |a: &str| args.iter().position(|x| x == a).unwrap_or_else(|| panic!("缺少参数 {a}: {args:?}"));
+        assert!(pos("-rtsp_transport") < pos("-i"));
+        assert_eq!(args[pos("-rtsp_transport") + 1], "tcp");
+        assert!(pos("-rw_timeout") < pos("-i"));
+        assert_eq!(args[pos("-rw_timeout") + 1], "2500000");
+        assert_eq!(args[pos("-i") + 1], "rtsp://user:pw@127.0.0.1:554/s");
+        assert_eq!(args[pos("-vf") + 1], "scale=320:240");
+        assert_eq!(args[pos("-r") + 1], "7");
+        assert!(args.windows(2).any(|w| w == ["-f", "rawvideo"]));
+        assert!(args.windows(2).any(|w| w == ["-pix_fmt", "rgb24"]));
+        for flag in ["-an", "-sn", "-dn"] {
+            assert!(args.iter().any(|a| a == flag), "缺少 {flag}");
+        }
+        assert_eq!(args.last().map(|s| s.as_str()), Some("pipe:1"));
+        assert!(!args.iter().any(|a| a.contains("ffprobe")));
+        let tiny = rtsp_ffmpeg_args("rtsp://h/s", 64, 48, 5, Duration::from_millis(10));
+        let i = tiny.iter().position(|a| a == "-rw_timeout").unwrap();
+        assert!(tiny[i + 1].parse::<u64>().unwrap() >= 1_000_000);
+
+        let lp = loop_file_ffmpeg_args(Path::new("D:/tmp/a.mp4"), 321, 241, 7);
+        let lpos = |a: &str| lp.iter().position(|x| x == a).unwrap();
+        assert!(lpos("-stream_loop") < lpos("-i"), "-stream_loop 必须在 -i 之前");
+        assert_eq!(lp[lpos("-stream_loop") + 1], "-1");
+        assert_eq!(lp[lpos("-vf") + 1], "scale=320:240");
+        assert_eq!(lp.last().map(|s| s.as_str()), Some("pipe:1"));
+
+        let s = FfmpegStreamSource::rtsp("ffmpeg", "rtsp://127.0.0.1:8554/x", 321, 15, 0, Duration::from_millis(1000));
+        assert_eq!((s.width, s.height, s.fps), (320, 16, 1));
+        let lf = FfmpegStreamSource::loop_file("ffmpeg", PathBuf::from("x.mp4"), 65, 49, 5, Duration::from_secs(1));
+        assert_eq!((lf.width, lf.height, lf.fps), (64, 48, 5));
+    }
+
+    #[test]
+    fn loop_file_source_decodes_more_than_one_cycle() {
+        let dir = std::env::temp_dir().join(format!("rw-t3-loop-{}-{}", std::process::id(), now_ms()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let video = dir.join("sample.mp4");
+        let make = |enc: &str| {
+            Command::new("ffmpeg")
+                .args(["-y", "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc=size=64x48:rate=5", "-t", "0.4", "-c:v", enc, "-pix_fmt", "yuv420p"])
+                .arg(&video)
+                .output()
+                .expect("应能启动 PATH 中的 ffmpeg 生成测试视频")
+        };
+        let mut out = make("libx264");
+        if !out.status.success() {
+            out = make("mpeg4");
+        }
+        assert!(out.status.success(), "ffmpeg 生成测试视频失败: {}", String::from_utf8_lossy(&out.stderr));
+        assert!(std::fs::metadata(&video).unwrap().len() > 0);
+
+        let mut cfg = MediaConfig::default();
+        cfg.camera.width = 64;
+        cfg.camera.height = 48;
+        cfg.camera.fps = 5;
+        cfg.camera.open_timeout_ms = 10000;
+        cfg.camera.read_timeout_ms = 5000;
+        let mut src = open_source(&video.to_string_lossy(), &cfg).expect("本地视频裸路径应构造成功");
+        src.open().expect("本地循环视频应打开成功");
+        for i in 0..6 {
+            let f = src.next_frame(Duration::from_secs(5)).expect("读帧不应报错").unwrap_or_else(|| panic!("循环源应在第 {i} 帧前返回 Some 而非 EOF"));
+            assert_eq!((f.width, f.height, f.rgb.len()), (64, 48, 64 * 48 * 3));
+        }
+        src.close();
+        assert!(src.next_frame(Duration::from_millis(100)).is_err(), "close 后取帧应报未打开");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn is_local_video_spec_allows_bare_video_names_and_excludes_schemes() {
+        assert!(is_local_video_spec("loop.mp4"), "纯扩展名裸文件名应判为本地循环视频");
+        assert!(is_local_video_spec("LOOP.MKV"));
+        assert!(is_local_video_spec("a.webm"));
+        assert!(!is_local_video_spec("rtsp://127.0.0.1:8554/loop.mp4"));
+        assert!(!is_local_video_spec("http://example.com/a.mp4"));
+        assert!(!is_local_video_spec("images:loop.mp4"));
+        assert!(!is_local_video_spec("ffmpeg:loop.mp4"));
+        assert!(!is_local_video_spec("device:loop.mp4"));
+        assert!(!is_local_video_spec("foo:bar.mp4"), "非盘符 scheme 前缀不当本地裸路径");
+        assert!(open_source("loop.mp4", &MediaConfig::default()).is_ok(), "裸文件名 open_source 应构造 Ok");
+    }
+
+    #[test]
+    fn open_source_missing_local_video_constructs_and_open_errors() {
+        let mut cfg = MediaConfig::default();
+        cfg.camera.open_timeout_ms = 3000;
+        let spec = std::env::temp_dir().join(format!("rw-t3-missing-{}", std::process::id())).join("sub/missing.mp4");
+        let mut src = open_source(&spec.to_string_lossy(), &cfg).expect("不存在的循环文件路径也应构造成功");
+        let err = src.open().expect_err("不存在的视频 open 应失败并带原因");
+        assert!(err.contains("ms") && err.contains("stderr 尾部"), "{err}");
+        src.close();
+    }
+
+    #[test]
+    fn redact_source_text_masks_userinfo_password() {
+        assert_eq!(
+            redact_source_text("rtsp://admin:secret123@192.168.1.64:554/a?x=1"),
+            "rtsp://admin:***@192.168.1.64:554/a?x=1"
+        );
+        let line = redact_source_text("Error opening rtsp://u:topsecret@10.0.0.1:554/Streaming failed");
+        assert!(!line.contains("topsecret"), "{line}");
+        assert!(line.contains("rtsp://u:***@10.0.0.1:554/Streaming"), "{line}");
     }
 }

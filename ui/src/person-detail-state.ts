@@ -55,6 +55,7 @@ export function mergeTargetOptions(
   const out: Array<{ key: string; personId: number; clusterId: number; label: string }> = [];
   for (const p of people) {
     if (p.personId === currentPersonId) continue;
+    if (p.kind === 'ignored' || p.kind === 'blocked') continue;
     if (p.rawName !== undefined) {
       if (p.rawName === null || p.rawName.trim() === '') continue;
     } else if (!p.name || p.name.trim() === '') {
@@ -73,12 +74,16 @@ export function mergeTargetOptions(
 
 function fallbackNameByCategory(kindCategory?: string): string {
   if (kindCategory === 'owner') return '家人';
+  if (kindCategory === 'family') return '家人';
+  if (kindCategory === 'guest') return '访客';
   if (kindCategory === 'stranger') return '陌生人';
   return '朋友'; // known 及其它
 }
 
 function fallbackKindByCategory(kindCategory?: string): string {
   if (kindCategory === 'owner') return '本人';
+  if (kindCategory === 'family') return '家人';
+  if (kindCategory === 'guest') return '访客';
   if (kindCategory === 'known') return '熟人';
   if (kindCategory === 'stranger') return '陌生人';
   return '朋友';

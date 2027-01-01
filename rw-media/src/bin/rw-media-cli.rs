@@ -65,8 +65,8 @@ fn usage() {
     println!(
         "rw-media-cli <子命令> [选项]\n\
          \n\
-         probe  [--list] [--json] [--device N] [--out JPG] [--config PATH]\n\
-                枚举 dshow 设备并抓 1 帧存 jpg\n\
+         probe  [--list] [--json] [--device N] [--source URL_OR_FILE] [--out JPG] [--config PATH]\n\
+                抓 1 帧存 jpg（默认测合并配置 camera.source，无则测本机设备；显式 --device 优先）\n\
                 --list 只枚举设备不抓帧；配合 --json 输出单行 UTF-8 JSON：\n\
                 成功 {{\"ok\":true,\"videos\":[...],\"audios\":[...]}}（退出码 0）；\n\
                 失败 {{\"ok\":false,\"error\":\"...\"}}（退出码 2）\n\
@@ -180,83 +180,173 @@ fn cmd_probe_list(cli: &Cli) -> i32 {
     0
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ProbeSourceChoice {
+    Device(usize),
+    Source(String),
+}
+
+/// probe 目标源优先级：显式 --device > 非空 --source > 合并配置 camera.source > camera.index。
+fn select_probe_source(
+    device_flag: Option<&str>,
+    source_flag: Option<&str>,
+    cfg_source: Option<&str>,
+    cfg_index: usize,
+) -> Result<ProbeSourceChoice, String> {
+    if let Some(d) = device_flag {
+        let idx: usize = d.trim().parse().map_err(|_| format!("--device 需要数字索引: {d}"))?;
+        return Ok(ProbeSourceChoice::Device(idx));
+    }
+    let from_source = |s: &str| -> Result<ProbeSourceChoice, String> {
+        let t = s.trim();
+        // 与 open_source 的 device 解析一致（小写 `device:` 前缀）：归入设备分支保留列表打印与越界 exit=2 契约
+        if let Some(rest) = t.strip_prefix("device:") {
+            let idx: usize = rest.trim().parse().map_err(|_| format!("device: 后需要数字索引: {rest}"))?;
+            return Ok(ProbeSourceChoice::Device(idx));
+        }
+        Ok(ProbeSourceChoice::Source(t.to_string()))
+    };
+    if let Some(s) = source_flag.map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        return from_source(s);
+    }
+    if let Some(s) = cfg_source.map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        return from_source(s);
+    }
+    Ok(ProbeSourceChoice::Device(cfg_index))
+}
+
 fn cmd_probe(cli: &Cli) -> i32 {
     if cli.has_flag("--list") {
         return cmd_probe_list(cli);
     }
-    let cfg = match load_cfg(cli) {
+    let cfg_flag = cli.flag("--config").filter(|p| !p.is_empty());
+    let (cfg, app_cfg, cfg_root): (MediaConfig, Option<rw_core::AppConfig>, PathBuf) = match &cfg_flag {
+        Some(p) => {
+            let root = data_root(cli);
+            let app = match rw_core::load_config_with_root(Path::new(p.as_str()), Some(&root)) {
+                Ok(a) => a,
+                Err(e) => {
+                    eprintln!("配置错误: {e}");
+                    return 2;
+                }
+            };
+            let mc = match rw_media::media_config_from_app(&app, &root) {
+                Ok(m) => m,
+                Err(e) => {
+                    eprintln!("配置错误: {e}");
+                    return 2;
+                }
+            };
+            (mc, Some(app), root)
+        }
+        None => match load_cfg(cli) {
+            Ok(c) => (c, None, data_root(cli)),
+            Err(e) => {
+                eprintln!("配置错误: {e}");
+                return 2;
+            }
+        },
+    };
+    let redact_err = |msg: &str| -> String {
+        let masked = capture::redact_source_text(msg);
+        match &app_cfg {
+            Some(a) => rw_core::redact::redact_text(&masked, a),
+            None => masked,
+        }
+    };
+    let choice = match select_probe_source(
+        cli.flag("--device").as_deref(),
+        cli.flag("--source").as_deref(),
+        cfg.camera.source.as_deref(),
+        cfg.camera.index,
+    ) {
         Ok(c) => c,
         Err(e) => {
-            eprintln!("配置错误: {e}");
+            eprintln!("{e}");
             return 2;
         }
     };
-    let ffmpeg = cfg.record.ffmpeg.clone();
-    let devices = match capture::list_devices(&ffmpeg) {
-        Ok(d) => d,
-        Err(e) => {
-            eprintln!("枚举设备失败: {e}");
-            return 2;
-        }
-    };
-    let videos: Vec<&capture::DeviceInfo> = devices.iter().filter(|d| d.kind == "video").collect();
-    let audios: Vec<&capture::DeviceInfo> = devices.iter().filter(|d| d.kind == "audio").collect();
-    println!("视频设备 {} 个:", videos.len());
-    for (i, d) in videos.iter().enumerate() {
-        println!("  [{}] {}", i, d.name);
-    }
-    println!("音频设备 {} 个:", audios.len());
-    for (i, d) in audios.iter().enumerate() {
-        println!("  [{}] {}", i, d.name);
-    }
-    if videos.is_empty() {
-        eprintln!("错误: 未发现视频采集设备（检查连接/驱动，或是否被其他程序独占）");
-        return 3;
-    }
-    let dev_arg = cli
-        .flag("--device")
-        .unwrap_or_else(|| cfg.camera.index.to_string());
-    let idx: usize = match dev_arg.parse() {
-        Ok(v) => v,
-        Err(_) => {
-            eprintln!("--device 需要数字索引: {dev_arg}");
-            return 2;
-        }
-    };
-    let Some(sel) = videos.get(idx) else {
-        eprintln!("错误: 视频设备索引 {idx} 超出范围（共 {} 个）", videos.len());
-        return 2;
-    };
-    let mut src = DeviceSource::new(
-        &ffmpeg,
-        &sel.name,
-        cfg.camera.width,
-        cfg.camera.height,
-        cfg.camera.fps,
-    );
-    if let Err(e) = src.open() {
-        eprintln!("打不开设备 [{}] {}: {e}", idx, sel.name);
-        return 3;
-    }
-    let timeout =
-        Duration::from_millis((cfg.camera.open_timeout_ms + cfg.camera.read_timeout_ms).max(3000));
-    let frame = match src.next_frame(timeout) {
-        Ok(Some(f)) => f,
-        Ok(None) => {
+    let timeout = Duration::from_millis((cfg.camera.open_timeout_ms + cfg.camera.read_timeout_ms).max(3000));
+
+    let frame: Frame = match choice {
+        ProbeSourceChoice::Device(idx) => {
+            let ffmpeg = cfg.record.ffmpeg.clone();
+            let devices = match capture::list_devices(&ffmpeg) {
+                Ok(d) => d,
+                Err(e) => {
+                    eprintln!("枚举设备失败: {e}");
+                    return 2;
+                }
+            };
+            let videos: Vec<&capture::DeviceInfo> = devices.iter().filter(|d| d.kind == "video").collect();
+            let audios: Vec<&capture::DeviceInfo> = devices.iter().filter(|d| d.kind == "audio").collect();
+            println!("视频设备 {} 个:", videos.len());
+            for (i, d) in videos.iter().enumerate() {
+                println!("  [{}] {}", i, d.name);
+            }
+            println!("音频设备 {} 个:", audios.len());
+            for (i, d) in audios.iter().enumerate() {
+                println!("  [{}] {}", i, d.name);
+            }
+            if videos.is_empty() {
+                eprintln!("错误: 未发现视频采集设备（检查连接/驱动，或是否被其他程序独占）");
+                return 3;
+            }
+            let Some(sel) = videos.get(idx) else {
+                eprintln!("错误: 视频设备索引 {idx} 超出范围（共 {} 个）", videos.len());
+                return 2;
+            };
+            let mut src = DeviceSource::new(&ffmpeg, &sel.name, cfg.camera.width, cfg.camera.height, cfg.camera.fps);
+            if let Err(e) = src.open() {
+                eprintln!("打不开设备 [{}] {}: {}", idx, sel.name, redact_err(&e));
+                return 3;
+            }
+            let res = src.next_frame(timeout);
             src.close();
-            eprintln!(
-                "错误: 设备已打开但 {}ms 内未读到画面（可能被其他程序占用）",
-                timeout.as_millis()
-            );
-            return 3;
+            match res {
+                Ok(Some(f)) => f,
+                Ok(None) => {
+                    eprintln!("错误: 设备已打开但 {}ms 内未读到画面（可能被其他程序占用）", timeout.as_millis());
+                    return 3;
+                }
+                Err(e) => {
+                    eprintln!("抓帧失败: {}", redact_err(&e));
+                    return 3;
+                }
+            }
         }
-        Err(e) => {
+        ProbeSourceChoice::Source(spec) => {
+            // 与 watcher 一致：非 scheme 相对本地路径在配置 root 下存在时按 root 解析
+            let has_scheme = spec.find(':').map(|i| i > 1).unwrap_or(false);
+            let spec = if has_scheme { spec } else { resolve_local_probe_source(&cfg_root, &spec) };
+            println!("测试来源: {}", redact_err(&spec));
+            // 非 device 来源绝不调用 list_devices，直接按真实源打开抓帧
+            let mut src = match capture::open_source(&spec, &cfg) {
+                Ok(s) => s,
+                Err(e) => {
+                    eprintln!("初始化采集源失败: {}", redact_err(&e));
+                    return 3;
+                }
+            };
+            if let Err(e) = src.open() {
+                eprintln!("打不开采集源: {}", redact_err(&e));
+                return 3;
+            }
+            let res = src.next_frame(timeout);
             src.close();
-            eprintln!("抓帧失败: {e}");
-            return 3;
+            match res {
+                Ok(Some(f)) => f,
+                Ok(None) => {
+                    eprintln!("错误: 采集源已打开但 {}ms 内未读到画面", timeout.as_millis());
+                    return 3;
+                }
+                Err(e) => {
+                    eprintln!("抓帧失败: {}", redact_err(&e));
+                    return 3;
+                }
+            }
         }
     };
-    src.close();
     let out = match cli.flag("--out") {
         Some(v) if !v.is_empty() => PathBuf::from(v),
         _ => DataPaths::new(data_root(cli)).var_dir().join("media").join("preview.jpg"),
@@ -276,6 +366,19 @@ fn cmd_probe(cli: &Cli) -> i32 {
             eprintln!("写图失败: {e}");
             3
         }
+    }
+}
+
+fn resolve_local_probe_source(root: &Path, spec: &str) -> String {
+    let s = spec.trim();
+    if s.is_empty() || Path::new(s).is_absolute() {
+        return s.to_string();
+    }
+    let joined = root.join(s);
+    if joined.exists() {
+        joined.to_string_lossy().to_string()
+    } else {
+        s.to_string()
     }
 }
 
@@ -599,5 +702,53 @@ fn cmd_record(cli: &Cli) -> i32 {
     } else {
         eprintln!("录像意外未处于录制状态");
         4
+    }
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn select_probe_source_priority_rules() {
+        assert_eq!(
+            select_probe_source(Some("2"), Some("rtsp://127.0.0.1:1/a"), Some("ffmpeg:x"), 0).unwrap(),
+            ProbeSourceChoice::Device(2)
+        );
+        assert_eq!(
+            select_probe_source(None, Some("  rtsp://127.0.0.1:8554/live  "), Some("ffmpeg:x.mp4"), 1).unwrap(),
+            ProbeSourceChoice::Source("rtsp://127.0.0.1:8554/live".into())
+        );
+        assert_eq!(
+            select_probe_source(None, Some("   "), Some("videos/loop.mp4"), 3).unwrap(),
+            ProbeSourceChoice::Source("videos/loop.mp4".into())
+        );
+        assert_eq!(select_probe_source(None, None, None, 4).unwrap(), ProbeSourceChoice::Device(4));
+        assert_eq!(select_probe_source(None, Some(""), Some("  "), 5).unwrap(), ProbeSourceChoice::Device(5));
+        assert!(select_probe_source(Some("abc"), Some("rtsp://h/a"), None, 0).is_err());
+        assert!(select_probe_source(Some("-1"), None, None, 0).is_err());
+    }
+
+    #[test]
+    fn select_probe_source_device_string_in_source_goes_device_branch() {
+        assert_eq!(
+            select_probe_source(None, Some("device:2"), None, 0).unwrap(),
+            ProbeSourceChoice::Device(2)
+        );
+        assert_eq!(
+            select_probe_source(None, Some("  device:3 "), Some("rtsp://h/x"), 0).unwrap(),
+            ProbeSourceChoice::Device(3)
+        );
+        assert_eq!(
+            select_probe_source(None, None, Some("device:1"), 0).unwrap(),
+            ProbeSourceChoice::Device(1)
+        );
+        assert!(select_probe_source(None, Some("device:abc"), None, 0).is_err());
+        assert!(select_probe_source(None, Some("device:"), None, 0).is_err());
+        assert_eq!(
+            select_probe_source(None, Some("rtsp://h/device:2"), None, 0).unwrap(),
+            ProbeSourceChoice::Source("rtsp://h/device:2".into())
+        );
     }
 }

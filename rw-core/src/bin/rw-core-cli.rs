@@ -4,7 +4,7 @@ use rw_core::event::EventRecord;
 use rw_core::notify::{build_channel, http::UreqTransport, Message};
 use rw_core::outbox::Outbox;
 use rw_core::policy::{compose_enter, EnterSignal};
-use rw_core::redact::{redact_config, redact_text, redact_wecom_webhook};
+use rw_core::redact::{redact_text, redact_url, redact_wecom_webhook, redact_yaml_value};
 use rw_vision::PersonKind;
 use serde_json::json;
 use std::path::PathBuf;
@@ -17,7 +17,7 @@ rw-core-cli — room-watch core 命令行（默认离线；仅 --send 联网）
   rw-core-cli [--config PATH] [--root DIR] <命令>
 
 命令:
-  config show [--json]              打印生效配置（凭据已打码）
+  config show [--json]              打印生效配置（含 ui 段；凭据已打码）
   config set <key>=<value>...       写入同目录 config.local.yaml（最小增量，不改主配置）
   event demo [--kind owner|known|stranger] [--hits N] [--prompt]
                                     写入一条示例事件并入 outbox（同事务）
@@ -80,8 +80,10 @@ fn has_flag(args: &[String], name: &str) -> bool {
 }
 
 fn cmd_config_show(cli: &Cli, args: &[String]) -> Result<(), String> {
-    let cfg = load(cli)?;
-    let red = redact_config(&cfg)?;
+    // T8B：合并原始文档级展示（defaults + 主配置 + config.local.yaml），保留 `ui` 等强类型之外的段
+    // （AppConfig 强类型反序列化会丢弃未知段）；敏感叶子仍走 redact.rs 既有规则打码。
+    let doc = rw_core::config::merged_effective_doc(&cli.config, cli.root.as_deref())?;
+    let red = redact_yaml_value(&doc);
     if has_flag(args, "--json") {
         let j = serde_json::to_value(&red).map_err(|e| e.to_string())?;
         println!("{}", serde_json::to_string_pretty(&j).map_err(|e| e.to_string())?);
@@ -90,6 +92,7 @@ fn cmd_config_show(cli: &Cli, args: &[String]) -> Result<(), String> {
     }
     Ok(())
 }
+
 
 fn cmd_config_set(cli: &Cli, args: &[String]) -> Result<(), String> {
     if args.is_empty() {
@@ -111,9 +114,11 @@ fn cmd_event_demo(cli: &Cli, args: &[String]) -> Result<(), String> {
     let cfg = load(cli)?;
     let kind = match flag_value(args, "--kind").as_deref().unwrap_or("stranger") {
         "owner" => PersonKind::Owner,
+        "family" => PersonKind::Family,
+        "guest" => PersonKind::Guest,
         "known" => PersonKind::Known,
         "stranger" => PersonKind::Stranger,
-        other => return Err(format!("--kind 仅支持 owner|known|stranger，收到 {other}")),
+        other => return Err(format!("--kind 仅支持 owner|family|guest|known|stranger，收到 {other}")),
     };
     let hits: u32 = flag_value(args, "--hits").and_then(|v| v.parse().ok()).unwrap_or(1).max(1);
     let prompt = has_flag(args, "--prompt");
@@ -216,18 +221,22 @@ fn cmd_outbox_drain(cli: &Cli, args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+pub(crate) fn test_target_summary(channel: &str, cfg: &AppConfig) -> String {
+    match channel.trim().to_ascii_lowercase().as_str() {
+        "wecom_bot" => redact_url(&redact_wecom_webhook(&cfg.notify.wecom_bot.webhook)),
+        "webhook" => redact_url(&cfg.notify.webhook.url),
+        "wxpusher" => "https://wxpusher.zjiecode.com/api/send/message (appToken=***, uid=***)".to_string(),
+        "serverchan" => "https://sctapi.ftqq.com/***.send".to_string(),
+        _ => "(无网络目标)".to_string(),
+    }
+}
+
 fn cmd_notify_test(cli: &Cli, args: &[String]) -> Result<(), String> {
     let cfg = load(cli)?;
     let channel_name = flag_value(args, "--channel").unwrap_or_else(|| cfg.notify.channel.clone());
     let text = flag_value(args, "--text").unwrap_or_else(|| "room-watch 通知测试".to_string());
     let send = has_flag(args, "--send");
-    let target = match channel_name.trim().to_ascii_lowercase().as_str() {
-        "wecom_bot" => redact_wecom_webhook(&cfg.notify.wecom_bot.webhook),
-        "webhook" => cfg.notify.webhook.url.clone(),
-        "wxpusher" => "https://wxpusher.zjiecode.com/api/send/message (appToken=***, uid=***)".to_string(),
-        "serverchan" => "https://sctapi.ftqq.com/***.send".to_string(),
-        _ => "(无网络目标)".to_string(),
-    };
+    let target = test_target_summary(&channel_name, &cfg);
     println!("渠道: {}", channel_name);
     println!("目标: {}", redact_text(&target, &cfg));
     println!("内容: {}", redact_text(&text, &cfg));
@@ -297,3 +306,19 @@ fn main() -> ExitCode {
     }
 }
 
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn t3s_test_target_summary_masks_webhook_query_and_userinfo() {
+        let mut cfg = AppConfig::default();
+        cfg.notify.webhook.url = "https://hookuser:HookPass123@hook.example.com/notify?token=HookToken456&foo=bar".into();
+        let target = test_target_summary("webhook", &cfg);
+        assert!(!target.contains("HookPass123") && !target.contains("HookToken456"), "{target}");
+        assert!(target.contains("hookuser:***@") && target.contains("foo=bar"), "{target}");
+        let shown = redact_text(&format!("目标: {target}"), &cfg);
+        assert!(!shown.contains("HookPass123") && !shown.contains("HookToken456"), "{shown}");
+    }
+}

@@ -79,7 +79,7 @@ impl WeComBot {
     }
 
     /// 录像：体积检查 →（可选转码）→ upload_media 拿 media_id → file 消息。
-    /// `text_sent` 表示主文字已发出：超限降级时直接算成功（只发文字，不再补发说明）。
+    /// `text_sent` 表示主文字已发出：超限降级时仍补发未推送说明，并返回非成功终态结果。
     fn send_video(&self, path: &std::path::Path, text_sent: bool) -> DeliveryResult {
         let meta = match std::fs::metadata(path) {
             Ok(m) if m.is_file() => m,
@@ -144,18 +144,17 @@ impl WeComBot {
         self.post_wecom(&json!({"msgtype": "file", "file": {"media_id": media_id}}))
     }
 
-    /// 超限降级：主文字已在前面发出 → 视为成功（只发文字）。
-    /// 若这条消息原本只有视频没有文字，则补发一条说明文字。
-    fn degrade_video_only(&self, path: &std::path::Path, text_sent: bool) -> DeliveryResult {
-        if text_sent {
-            return DeliveryResult::success();
+    /// 超限降级：补发一条明确的“未推送视频”说明文字（不泄露本机完整路径）。
+    /// 说明文字发送成功 → 返回非重试永久结果（outbox 落 failed_permanent，不伪装 delivered）；
+    /// 说明文字发送失败 → 返回真实失败 DeliveryResult 供重试/报错。
+    fn degrade_video_only(&self, path: &std::path::Path, _text_sent: bool) -> DeliveryResult {
+        let fname = path.file_name().and_then(|s| s.to_str()).unwrap_or("video.mp4");
+        let note = format!("录像超过 {} MB 上限，未推送视频，仅本机可看（{fname}）", self.max_mb);
+        let res = self.send_text(&note);
+        if !res.ok {
+            return res;
         }
-        let note = format!(
-            "录像超过 {} MB 上限，未推送视频，仅本机可看：{}",
-            self.max_mb,
-            path.display()
-        );
-        self.send_text(&note)
+        DeliveryResult::permanent("录像超过大小上限未推送，说明文字已送达（仅本机可看）")
     }
 }
 
@@ -213,5 +212,137 @@ impl Channel for WeComBot {
             return fail.clone();
         }
         DeliveryResult::success()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::outbox::{Outbox, OutboxSettings, OutboxStatus};
+    use std::collections::VecDeque;
+    use std::path::PathBuf;
+    use std::sync::Mutex;
+
+    #[derive(Debug, Clone)]
+    struct Req {
+        multipart: bool,
+        body: Value,
+        data_len: usize,
+    }
+
+    struct MockT {
+        reqs: Mutex<Vec<Req>>,
+        responses: Mutex<VecDeque<Result<HttpResponse, String>>>,
+    }
+    impl MockT {
+        fn new(responses: Vec<Result<HttpResponse, String>>) -> Arc<Self> {
+            Arc::new(Self { reqs: Mutex::new(Vec::new()), responses: Mutex::new(responses.into()) })
+        }
+        fn pop(&self) -> Result<HttpResponse, String> {
+            self.responses.lock().unwrap().pop_front().unwrap_or_else(|| Err("mock empty".into()))
+        }
+    }
+    impl Transport for MockT {
+        fn post_json(&self, _url: &str, body: &Value, _t: u64) -> Result<HttpResponse, String> {
+            self.reqs.lock().unwrap().push(Req { multipart: false, body: body.clone(), data_len: 0 });
+            self.pop()
+        }
+        fn post_form(&self, _u: &str, _f: &[(String, String)], _t: u64) -> Result<HttpResponse, String> {
+            unimplemented!()
+        }
+        fn post_multipart(&self, _u: &str, _f: &str, _fn: &str, _ct: &str, data: &[u8], _t: u64) -> Result<HttpResponse, String> {
+            self.reqs.lock().unwrap().push(Req { multipart: true, body: Value::Null, data_len: data.len() });
+            self.pop()
+        }
+    }
+
+    fn big_video(tag: &str) -> (PathBuf, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("rw-wecom-t2-{}-{}", std::process::id(), tag));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("rec.mp4");
+        std::fs::write(&p, vec![0u8; 1_500_000]).unwrap();
+        (dir, p)
+    }
+
+    fn ok_text() -> Result<HttpResponse, String> {
+        Ok(HttpResponse { status: 200, body: r#"{"errcode":0,"errmsg":"ok"}"#.into() })
+    }
+
+    #[test]
+    fn over_limit_video_with_text_sends_note_and_marks_failed_permanent() {
+        let (dir, big) = big_video("with_text");
+        let mock = MockT::new(vec![ok_text(), ok_text()]);
+        let vcfg = WeComVideoConfig { max_mb: 1, ..WeComVideoConfig::default() };
+        let ch = WeComBot::new("https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=K", &vcfg, true, mock.clone());
+        let res = ch.send(&Message {
+            text: "主告警文字".into(),
+            video_path: Some(big.clone()),
+            ..Message::default()
+        });
+        assert!(!res.ok && !res.retryable, "超限视频投递不得伪装成功或无限重试: {res:?}");
+        let reqs = mock.reqs.lock().unwrap();
+        assert_eq!(reqs.len(), 2, "应发主文字 + 未推送视频说明文字，且不 upload_media: {reqs:?}");
+        assert!(reqs.iter().all(|r| !r.multipart));
+        assert_eq!(reqs[0].body["text"]["content"], "主告警文字");
+        let note = reqs[1].body["text"]["content"].as_str().unwrap_or("");
+        assert!(note.contains("未推送视频") && note.contains("超过"), "说明文字应明确未推送视频: {note}");
+        assert!(!note.contains(&dir.to_string_lossy().to_string()), "说明文字不得泄露本机完整路径: {note}");
+        drop(reqs);
+
+        let ob = Outbox::open_in_memory_with_settings(OutboxSettings::default()).unwrap();
+        let oid = ob.enqueue("wecom_bot", None, "{}", 1_000).unwrap().unwrap();
+        let st = ob.mark_result(oid, &res, 1_001).unwrap();
+        assert_eq!(st, OutboxStatus::FailedPermanent);
+        assert_eq!(ob.get(oid).unwrap().unwrap().status, OutboxStatus::FailedPermanent);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn over_limit_video_without_text_sends_note_and_returns_non_success() {
+        let (dir, big) = big_video("no_text");
+        let mock = MockT::new(vec![ok_text()]);
+        let vcfg = WeComVideoConfig { max_mb: 1, ..WeComVideoConfig::default() };
+        let ch = WeComBot::new("https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=K", &vcfg, true, mock.clone());
+        let res = ch.send(&Message { text: String::new(), video_path: Some(big), ..Message::default() });
+        assert!(!res.ok && !res.retryable, "纯视频超限时说明送达后仍应返回非成功非重试: {res:?}");
+        let reqs = mock.reqs.lock().unwrap();
+        assert_eq!(reqs.len(), 1, "{reqs:?}");
+        let note = reqs[0].body["text"]["content"].as_str().unwrap_or("");
+        assert!(note.contains("未推送视频") && note.contains("仅本机可看"), "{note}");
+        assert!(!note.contains(&dir.to_string_lossy().to_string()), "不得泄露本机完整路径: {note}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn over_limit_video_note_send_failure_returns_real_retryable_failure() {
+        let (dir, big) = big_video("note_fail");
+        let mock = MockT::new(vec![ok_text(), Ok(HttpResponse { status: 503, body: "busy".into() })]);
+        let vcfg = WeComVideoConfig { max_mb: 1, ..WeComVideoConfig::default() };
+        let ch = WeComBot::new("https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=K", &vcfg, true, mock.clone());
+        let res = ch.send(&Message { text: "主告警".into(), video_path: Some(big), ..Message::default() });
+        assert!(!res.ok && res.retryable, "说明文字 503 失败应返回可重试失败: {res:?}");
+        assert_eq!(mock.reqs.lock().unwrap().len(), 2);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn small_video_still_uploads_and_sends_file_message() {
+        let dir = std::env::temp_dir().join(format!("rw-wecom-t2-small-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let small = dir.join("small.mp4");
+        std::fs::write(&small, b"small-mp4").unwrap();
+        let mock = MockT::new(vec![
+            ok_text(),
+            Ok(HttpResponse { status: 200, body: r#"{"errcode":0,"media_id":"M1"}"#.into() }),
+            ok_text(),
+        ]);
+        let ch = WeComBot::new("https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=K", &WeComVideoConfig::default(), true, mock.clone());
+        let res = ch.send(&Message { text: "录像".into(), video_path: Some(small), ..Message::default() });
+        assert!(res.ok, "{res:?}");
+        let reqs = mock.reqs.lock().unwrap();
+        assert_eq!(reqs.len(), 3);
+        assert!(reqs[1].multipart && reqs[1].data_len > 0);
+        assert_eq!(reqs[2].body["msgtype"], "file");
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

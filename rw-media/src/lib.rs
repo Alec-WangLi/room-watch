@@ -130,6 +130,26 @@ impl MediaConfig {
     }
 }
 
+/// 从合并后的 AppConfig 透传段构造 MediaConfig（模型与 snapshot.dir 相对路径按 root 归一）。
+pub fn media_config_from_app(app: &rw_core::AppConfig, root: &Path) -> Result<MediaConfig, String> {
+    let mut map = serde_yaml::Mapping::new();
+    let mut put = |name: &str, v: &Option<Value>| {
+        if let Some(v) = v {
+            map.insert(Value::String(name.to_string()), v.clone());
+        }
+    };
+    put("camera", &app.camera);
+    put("gate", &app.gate);
+    put("detector", &app.detector);
+    put("snapshot", &app.snapshot);
+    put("record", &app.record);
+    let text = serde_yaml::to_string(&Value::Mapping(map)).map_err(|e| format!("序列化媒体配置失败: {e}"))?;
+    let mut media = MediaConfig::from_yaml_str(&text)?;
+    media.detector.onnx_model = rw_core::paths::resolve_from(root, &media.detector.onnx_model).to_string_lossy().to_string();
+    media.snapshot.dir = rw_core::paths::resolve_from(root, &media.snapshot.dir).to_string_lossy().to_string();
+    Ok(media)
+}
+
 impl Default for MediaConfig {
     fn default() -> Self {
         Self::from_yaml_str("{}").expect("默认配置必须可解析")
@@ -186,5 +206,21 @@ mod tests {
         let p = std::env::temp_dir().join("rw_media_definitely_missing_config_12345.yaml");
         let err = MediaConfig::load(&p).unwrap_err();
         assert!(err.contains("读取配置失败"), "{err}");
+    }
+
+    #[test]
+    fn media_config_from_app_matches_sections_and_root() {
+        let mut app = rw_core::AppConfig::default();
+        app.camera = Some(serde_yaml::from_str("source: 'rtsp://127.0.0.1:8554/cam'\nwidth: 640\nheight: 360\nfps: 8\nopen_timeout_ms: 7000\n").unwrap());
+        app.detector = Some(serde_yaml::from_str("onnx_model: custom/y.onnx\ntrigger_frames: 4\n").unwrap());
+        app.snapshot = Some(serde_yaml::from_str("dir: shots\njpeg_quality: 80\n").unwrap());
+        let m = media_config_from_app(&app, Path::new("D:/data-root")).unwrap();
+        assert_eq!(m.camera.source.as_deref(), Some("rtsp://127.0.0.1:8554/cam"));
+        assert_eq!((m.camera.width, m.camera.height, m.camera.fps), (640, 360, 8));
+        assert_eq!(m.camera.open_timeout_ms, 7000);
+        assert_eq!(m.detector.trigger_frames, 4);
+        assert_eq!(m.snapshot.jpeg_quality, 80);
+        assert!(m.detector.onnx_model.replace('\\', "/").ends_with("data-root/custom/y.onnx"), "{}", m.detector.onnx_model);
+        assert!(m.snapshot.dir.replace('\\', "/").ends_with("data-root/shots"), "{}", m.snapshot.dir);
     }
 }

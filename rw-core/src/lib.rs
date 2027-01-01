@@ -20,7 +20,7 @@ pub use config::{load_config, load_config_with_root, merge_yaml, AppConfig};
 pub use event::EventRecord;
 pub use notify::{build_channel, Channel, Message, Transport};
 pub use outbox::{DeliveryResult, Outbox, OutboxItem, OutboxSettings, OutboxStatus};
-pub use paths::DataPaths;
+pub use paths::{configured_data_dirs, resolve_captures_dir, resolve_outbox_db, DataPaths};
 pub use policy::{compose_enter, EnterSignal, PolicyOutput};
 pub use store::{Db, EventStore};
 

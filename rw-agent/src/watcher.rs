@@ -15,12 +15,12 @@ use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use rw_core::config::{effective_channels, AppConfig, NotifyConfig};
+use rw_core::config::{channel_events_enabled, effective_channels, load_config_with_root, AppConfig, NotifyConfig};
 use rw_core::notify::build_channel;
 use rw_core::notify::http::UreqTransport;
 use rw_core::notify::{iso8601_utc, Message, Transport};
 use rw_core::outbox::{DeliveryResult, Outbox};
-use rw_core::paths::{resolve_from, DataPaths};
+use rw_core::paths::DataPaths;
 use rw_media::capture::open_source;
 use rw_media::gate::{is_busy, MotionGate};
 use rw_media::snapshot::LocalStamp;
@@ -261,7 +261,11 @@ fn write_json_atomic<T: Serialize>(path: &Path, v: &T) -> Result<(), String> {
 }
 
 pub fn write_status(path: &Path, st: &StatusFile) -> Result<(), String> {
-    write_json_atomic(path, st)
+    let mut clean = st.clone();
+    clean.source = rw_core::redact::redact_url(&clean.source);
+    clean.last_error = clean.last_error.as_deref().map(rw_core::redact::redact_text_urls);
+    clean.detail = clean.detail.as_deref().map(rw_core::redact::redact_text_urls);
+    write_json_atomic(path, &clean)
 }
 
 pub fn read_status(path: &Path) -> Option<StatusFile> {
@@ -270,7 +274,9 @@ pub fn read_status(path: &Path) -> Option<StatusFile> {
 }
 
 pub fn write_last_exit(path: &Path, ex: &LastExitFile) -> Result<(), String> {
-    write_json_atomic(path, ex)
+    let mut clean = ex.clone();
+    clean.detail = clean.detail.as_deref().map(rw_core::redact::redact_text_urls);
+    write_json_atomic(path, &clean)
 }
 
 pub fn read_last_exit(path: &Path) -> Option<LastExitFile> {
@@ -364,7 +370,8 @@ impl Logger {
             let _ = fs::remove_file(&old);
             let _ = fs::rename(&self.path, &old);
         }
-        let line = format!("[{}] [{level}] {msg}\n", iso(rw_core::now_ms()));
+        let safe_msg = rw_core::redact::redact_text_urls(msg);
+        let line = format!("[{}] [{level}] {safe_msg}\n", iso(rw_core::now_ms()));
         if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&self.path) {
             let _ = f.write_all(line.as_bytes());
         }
@@ -414,24 +421,42 @@ fn yaml_str(v: Option<&Yaml>, key: &str) -> Option<String> {
     v.and_then(|x| x.get(key)).and_then(|x| x.as_str()).map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
 }
 
-/// 从 AppConfig 透传段重建 MediaConfig（相对路径按数据根归一）。
+/// 从 AppConfig 透传段重建 MediaConfig（委托共享函数，相对路径按数据根归一）。
 pub fn media_config_from(app: &AppConfig, root: &Path) -> Result<MediaConfig, String> {
-    let mut map = serde_yaml::Mapping::new();
-    let mut put = |name: &str, v: &Option<Yaml>| {
-        if let Some(v) = v {
-            map.insert(Yaml::String(name.to_string()), v.clone());
+    rw_media::media_config_from_app(app, root)
+}
+
+/// 相对本地 camera.source 解析：非 scheme 的相对视频路径（含裸文件名/子目录，即使暂未挂载）无条件落在 root 下；
+/// 其它相对路径在 root 下存在时解析；scheme（rtsp/images/ffmpeg/device 等）与盘符绝对路径不变。
+fn resolve_local_camera_source(root: &Path, source: &str) -> String {
+    let s = source.trim();
+    if s.is_empty() || s.chars().any(|c| c.is_control()) {
+        return s.to_string();
+    }
+    if let Some(colon) = s.find(':') {
+        if colon > 1 && s[..colon].chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.')) {
+            return s.to_string();
         }
-    };
-    put("camera", &app.camera);
-    put("gate", &app.gate);
-    put("detector", &app.detector);
-    put("snapshot", &app.snapshot);
-    put("record", &app.record);
-    let text = serde_yaml::to_string(&Yaml::Mapping(map)).map_err(|e| format!("序列化媒体配置失败: {e}"))?;
-    let mut media = MediaConfig::from_yaml_str(&text)?;
-    media.detector.onnx_model = resolve_from(root, &media.detector.onnx_model).to_string_lossy().to_string();
-    media.snapshot.dir = resolve_from(root, &media.snapshot.dir).to_string_lossy().to_string();
-    Ok(media)
+    }
+    let p = Path::new(s);
+    if p.is_absolute() {
+        return s.to_string();
+    }
+    let joined = root.join(s);
+    let video_ext = p
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| matches!(e.to_ascii_lowercase().as_str(), "mp4" | "mkv" | "avi" | "mov" | "flv" | "wmv" | "ts" | "webm"))
+        .unwrap_or(false);
+    if video_ext || joined.exists() {
+        return joined.to_string_lossy().to_string();
+    }
+    s.to_string()
+}
+
+/// 采集源打开成功日志行：RTSP 等 URL 先掩码 userinfo 密码再落盘。
+fn capture_opened_log_line(source: &str) -> String {
+    format!("capture source opened: {}", rw_media::capture::redact_source_text(source))
 }
 
 pub fn load_agent_settings(
@@ -447,10 +472,13 @@ pub fn load_agent_settings(
     let app = rw_core::load_config_with_root(config_path, Some(root))?;
     let media = media_config_from(&app, root)?;
     let camera = app.camera.as_ref();
-    let source = source_override
-        .filter(|s| !s.trim().is_empty())
-        .or_else(|| yaml_str(camera, "source"))
-        .unwrap_or_else(|| format!("device:{}", yaml_u64(camera, "index", 0)));
+    let source = resolve_local_camera_source(
+        root,
+        &source_override
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| yaml_str(camera, "source"))
+            .unwrap_or_else(|| format!("device:{}", yaml_u64(camera, "index", 0))),
+    );
     let record = app.record.as_ref();
     let hold_seconds = yaml_f64(record, "idle_stop_seconds", yaml_f64(record, "hold_seconds", 8.0)).max(0.0);
     let stale_after_seconds = app
@@ -550,6 +578,53 @@ where
     }
 }
 
+/// 运行期共享的通知配置句柄（watcher 主线程与 outbox worker 共享；读写锁不跨 HTTP/await 持有）。
+pub type SharedNotifyConfig = std::sync::Arc<std::sync::RwLock<NotifyConfig>>;
+
+/// 通知配置热重载状态（仿 `VoiceReloadState`：好/坏指纹去重）。
+#[derive(Default)]
+pub struct NotifyReloadState {
+    last_good_fp: Option<Vec<FileFp>>,
+    last_bad_fp: Option<Vec<FileFp>>,
+}
+
+#[derive(Debug)]
+pub enum NotifyReloadEvent {
+    Changed(NotifyConfig),
+    Unchanged,
+    Failed(String),
+    SkippedFailed,
+}
+
+/// 主配置或 `config.local.yaml` 指纹变化时加载最新 `NotifyConfig`；坏配置保留旧指纹且同坏指纹只报一次错。
+pub fn poll_notify_config<F>(
+    config_path: &Path,
+    state: &mut NotifyReloadState,
+    mut loader: F,
+) -> NotifyReloadEvent
+where
+    F: FnMut() -> Result<NotifyConfig, String>,
+{
+    let fp = voice_config_files_fingerprint(config_path);
+    if state.last_good_fp.as_ref() == Some(&fp) {
+        return NotifyReloadEvent::Unchanged;
+    }
+    if state.last_bad_fp.as_ref() == Some(&fp) {
+        return NotifyReloadEvent::SkippedFailed;
+    }
+    match loader() {
+        Ok(cfg) => {
+            state.last_good_fp = Some(fp);
+            state.last_bad_fp = None;
+            NotifyReloadEvent::Changed(cfg)
+        }
+        Err(e) => {
+            state.last_bad_fp = Some(fp);
+            NotifyReloadEvent::Failed(e)
+        }
+    }
+}
+
 // ---------------------------------------------------------------- outbox 投递
 
 /// outbox payload → 通知 Message（图片/视频按当前磁盘状态读取）。
@@ -590,7 +665,18 @@ pub fn process_due_once(
             break;
         }
         let n = items.len();
+        let enabled_channels = effective_channels(notify);
         for item in &items {
+            // 开关优先于一切发送与视频文件检查：已入队但渠道被禁用/events=false 的项安全跳过（不发 HTTP、不误报录像缺失）。
+            let ch_norm = item.channel.trim().to_ascii_lowercase();
+            if !enabled_channels.iter().any(|c| c == &ch_norm) || !channel_events_enabled(notify, &ch_norm) {
+                let now = rw_core::now_ms();
+                let reason = "channel disabled or events=false: skip unsent pending item";
+                outbox.mark_skipped(item.id, now, reason)?;
+                logger.info(&format!("outbox id={} channel={} skipped reason={}", item.id, item.channel, reason));
+                total += 1;
+                continue;
+            }
             let payload = item.payload();
             if payload["kind"].as_str() == Some("video") {
                 let now = rw_core::now_ms();
@@ -605,11 +691,12 @@ pub fn process_due_once(
                         p.is_file()
                             && fs::metadata(&p).map(|m| m.len() > 0).unwrap_or(false)
                             && !rw_core::retention::is_recording_active(&rec_marker, now)
+                            && rw_media::record::ready_marker_for(&p).is_file()
                     })
                     .unwrap_or(false);
                 if !ready {
-                    // 关联录像已被清理/删除计划取消或仍在录制：标记非 pending 终态，绝不降级发纯文字。
-                    let reason = "关联录像不存在或已清理，跳过补发视频通知";
+                    // 关联录像未正常收尾（缺 .ready）/已被清理或仍在录制：标记非 pending 终态，绝不外发半成品或降级纯文字。
+                    let reason = "录像未正常收尾（缺 .ready）或已清理，跳过发送";
                     outbox.mark_result(item.id, &DeliveryResult::permanent(reason), now)?;
                     logger.info(&format!("outbox id={} {reason}", item.id));
                     total += 1;
@@ -632,7 +719,7 @@ pub fn process_due_once(
                     item.channel,
                     status,
                     item.attempts + 1,
-                    res.error
+                    rw_core::redact::redact_text_urls(&res.error)
                 ));
             }
             total += 1;
@@ -646,15 +733,40 @@ pub fn process_due_once(
 
 fn spawn_outbox_worker(
     outbox: Outbox,
-    notify: NotifyConfig,
+    notify_shared: SharedNotifyConfig,
+    config_path: PathBuf,
+    root: PathBuf,
     stop: Arc<AtomicBool>,
     logger: Logger,
 ) -> (JoinHandle<()>, Receiver<()>) {
     let (tx, rx) = mpsc::channel();
     let transport: Arc<dyn Transport> = Arc::new(UreqTransport::new());
     let handle = thread::spawn(move || {
+        let mut current_cfg = notify_shared
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let mut reload_state = NotifyReloadState::default();
+        let mut last_poll = Instant::now() - Duration::from_secs(2);
         while !stop.load(Ordering::Relaxed) {
-            if let Err(e) = process_due_once(&outbox, &notify, transport.clone(), &logger) {
+            if last_poll.elapsed() >= Duration::from_millis(500) {
+                last_poll = Instant::now();
+                match poll_notify_config(&config_path, &mut reload_state, || {
+                    load_config_with_root(&config_path, Some(&root)).map(|app| app.notify)
+                }) {
+                    NotifyReloadEvent::Changed(nc) => {
+                        current_cfg = nc.clone();
+                        *notify_shared.write().unwrap_or_else(|e| e.into_inner()) = nc;
+                        logger.info("notify config hot-reloaded in outbox worker");
+                    }
+                    NotifyReloadEvent::Failed(e) => {
+                        logger.warn(&format!("通知配置热重载失败，保留旧配置：{e}"));
+                    }
+                    NotifyReloadEvent::Unchanged | NotifyReloadEvent::SkippedFailed => {}
+                }
+            }
+            // 每轮使用本地快照，HTTP 发送期间不持有任何锁；channels 为空时线程仍常驻等待热启用。
+            if let Err(e) = process_due_once(&outbox, &current_cfg, transport.clone(), &logger) {
                 logger.error(&format!("outbox worker: {e}"));
             }
             thread::sleep(Duration::from_millis(150));
@@ -719,7 +831,8 @@ fn build_real_backends(settings: &AgentSettings) -> Result<(Box<dyn PersonDetect
 }
 
 fn is_finite_source(spec: &str) -> bool {
-    spec.starts_with("images:") || spec.starts_with("ffmpeg:")
+    let s = spec.trim();
+    s.starts_with("images:") || s.starts_with("ffmpeg:")
 }
 
 fn sleep_with_stop(root: &Path, secs: f64) -> bool {
@@ -769,10 +882,13 @@ fn stop_recording_and_notify(
     reason: &str,
     logger: &Logger,
     last_error: &mut Option<String>,
-    pipeline: &Pipeline,
+    pipeline: &mut Pipeline,
+    notify_shared: &SharedNotifyConfig,
     video_ts_ms: i64,
 ) {
     if let Some(o) = stop_and_log(recorder, reason, logger, last_error) {
+        let latest_notify = notify_shared.read().unwrap_or_else(|e| e.into_inner()).clone();
+        pipeline.set_notify(latest_notify);
         match pipeline.enqueue_video_notice(&o.path, video_ts_ms) {
             Ok(Some(id)) => logger.info(&format!(
                 "video notify enqueued outbox={} path={}",
@@ -829,6 +945,17 @@ impl RecWatch {
     }
 }
 
+/// 录像收尾看守 tick（与检测 gate / YOLO detect 结果解耦，主循环每帧必达处调用）。
+fn tick_recording_stop_reason(
+    rec: &RecWatch,
+    recording: bool,
+    now_s: f64,
+    max_s: f64,
+    hold_s: f64,
+) -> Option<&'static str> {
+    rec.stop_reason(recording, now_s, max_s, hold_s)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn mk_status(
     pid: u32,
@@ -852,15 +979,15 @@ fn mk_status(
         heartbeat_at: iso(now_ms),
         heartbeat_ms: now_ms,
         state: state.to_string(),
-        source: source.to_string(),
+        source: rw_core::redact::redact_url(source),
         frames,
         events_today,
         last_event_at: last_event_at.clone(),
-        last_error: last_error.clone(),
+        last_error: last_error.as_deref().map(rw_core::redact::redact_text_urls),
         dry_run,
         recording,
         version: VERSION.to_string(),
-        detail,
+        detail: detail.as_deref().map(rw_core::redact::redact_text_urls),
     }
 }
 
@@ -876,6 +1003,7 @@ pub struct WatcherOptions {
 }
 
 fn fail_exit(root: &Path, logger: &Logger, started_ms: i64, reason: &str, code: i32, detail: String, frames: u64) -> ExitOutcome {
+    let detail = rw_core::redact::redact_text_urls(&detail);
     let now = rw_core::now_ms();
     let at = iso(now);
     logger.error(&format!("agent failed reason={reason} code={code} detail={detail}"));
@@ -956,7 +1084,7 @@ pub fn run_watcher(opts: &WatcherOptions) -> ExitOutcome {
     };
     logger.info(&format!(
         "agent start pid={} version={} root={} source={} dry_run={} max_frames={:?}",
-        pid, VERSION, root.display(), settings.source, settings.dry_run, settings.max_frames
+        pid, VERSION, root.display(), rw_core::redact::redact_url(&settings.source), settings.dry_run, settings.max_frames
     ));
 
     let fake = std::env::var("RW_AGENT_TEST_FAKE").ok().as_deref() == Some("1");
@@ -987,8 +1115,16 @@ pub fn run_watcher(opts: &WatcherOptions) -> ExitOutcome {
 
     // outbox worker（dry-run 不启动发送线程）
     let worker_stop = Arc::new(AtomicBool::new(false));
-    let worker = if !settings.dry_run && !effective_channels(&settings.app.notify).is_empty() {
-        let h = spawn_outbox_worker(pipeline.outbox().clone(), settings.app.notify.clone(), worker_stop.clone(), logger.clone());
+    let notify_shared: SharedNotifyConfig = Arc::new(std::sync::RwLock::new(settings.app.notify.clone()));
+    let worker = if !settings.dry_run {
+        let h = spawn_outbox_worker(
+            pipeline.outbox().clone(),
+            notify_shared.clone(),
+            settings.config_path.clone(),
+            root.to_path_buf(),
+            worker_stop.clone(),
+            logger.clone(),
+        );
         logger.info("outbox worker started");
         Some(h)
     } else {
@@ -1024,6 +1160,7 @@ pub fn run_watcher(opts: &WatcherOptions) -> ExitOutcome {
     let loop_start = Instant::now();
     let mut last_status_write: Option<Instant> = None;
     let mut last_status_write_err_log: Option<Instant> = None;
+    let mut last_rec_touch = Instant::now();
     let mut voice_reload = VoiceReloadState::default();
     let finite = is_finite_source(&settings.source);
 
@@ -1051,7 +1188,7 @@ pub fn run_watcher(opts: &WatcherOptions) -> ExitOutcome {
             match open_source(&settings.source, &settings.media) {
                 Ok(mut s) => match s.open() {
                     Ok(()) => {
-                        logger.info(&format!("capture source opened: {}", settings.source));
+                        logger.info(&capture_opened_log_line(&settings.source));
                         backoff = settings.reconnect_seconds;
                         break 'open s;
                     }
@@ -1098,6 +1235,13 @@ pub fn run_watcher(opts: &WatcherOptions) -> ExitOutcome {
                     break 'outer;
                 }
             }
+            // 录像期间每 ≥5 秒刷新外层 .recording 心跳（无新帧循环也覆盖；observe 内部另有独立 5s touch）
+            if recorder.recording() && last_rec_touch.elapsed() >= Duration::from_secs(5) {
+                last_rec_touch = Instant::now();
+                if let Err(e) = recorder.touch_recording_marker() {
+                    logger.warn(&format!("录像活跃标记刷新失败（不中断录像）: {e}"));
+                }
+            }
             match source.next_frame(read_timeout) {
                 Ok(Some(frame)) => {
                     frames += 1;
@@ -1133,6 +1277,10 @@ pub fn run_watcher(opts: &WatcherOptions) -> ExitOutcome {
                                         detections: dets,
                                         stamp: LocalStamp::now(),
                                     };
+                                    {
+                                        let latest_notify = notify_shared.read().unwrap_or_else(|e| e.into_inner()).clone();
+                                        pipeline.set_notify(latest_notify);
+                                    }
                                     match pipeline.handle_trigger(input, Some(&mut recorder as &mut dyn TriggerRecorder)) {
                                         Ok(o) => {
                                             // 只有真的启动了录像才进入 hold / max_seconds 看守计时；
@@ -1154,11 +1302,12 @@ pub fn run_watcher(opts: &WatcherOptions) -> ExitOutcome {
                                             }
                                             let current_voice_cfg = voice.config_snapshot();
                                             if rw_aux::voice::should_speak_alert(&current_voice_cfg, &o.kind, o.face_detected) {
+                                                let voice_name = pipeline.voice_identity_name(&o);
                                                 let decision = rw_aux::voice::resolve_voice_decision(
                                                     &current_voice_cfg,
                                                     &rw_aux::voice::VoiceIdentity {
                                                         kind: &o.kind,
-                                                        name: o.name.as_deref(),
+                                                        name: voice_name.as_deref(),
                                                         cluster_id: o.cluster_id,
                                                         hits: o.hits as u64,
                                                     },
@@ -1208,27 +1357,30 @@ pub fn run_watcher(opts: &WatcherOptions) -> ExitOutcome {
                                         }
                                     }
                                 }
-                                if let Some(reason) = rec.stop_reason(
-                                    recorder.recording(),
-                                    now_s,
-                                    settings.media.record.max_seconds,
-                                    settings.hold_seconds,
-                                ) {
-                                    stop_recording_and_notify(
-                                        &mut recorder,
-                                        reason,
-                                        &logger,
-                                        &mut last_error,
-                                        &pipeline,
-                                        rec.video_ts_ms,
-                                    );
-                                }
                             }
                             Err(e) => {
                                 last_error = Some(format!("人形检测失败: {e}"));
                                 logger.error(&last_error.clone().unwrap());
                             }
                         }
+                    }
+                    // 录像 stop_reason 看守移出 gate.should_infer / detect Ok 分支：gate 拦截或持续 Err 也每帧检查
+                    if let Some(reason) = tick_recording_stop_reason(
+                        &rec,
+                        recorder.recording(),
+                        now_s,
+                        settings.media.record.max_seconds,
+                        settings.hold_seconds,
+                    ) {
+                        stop_recording_and_notify(
+                            &mut recorder,
+                            reason,
+                            &logger,
+                            &mut last_error,
+                            &mut pipeline,
+                            &notify_shared,
+                            rec.video_ts_ms,
+                        );
                     }
                     let due_status = last_status_write
                         .map(|t| t.elapsed() >= Duration::from_millis(STATUS_INTERVAL_MS))
@@ -1299,7 +1451,8 @@ pub fn run_watcher(opts: &WatcherOptions) -> ExitOutcome {
                             "reconnect",
                             &logger,
                             &mut last_error,
-                            &pipeline,
+                            &mut pipeline,
+                            &notify_shared,
                             rec.video_ts_ms,
                         );
                     }
@@ -1328,7 +1481,8 @@ pub fn run_watcher(opts: &WatcherOptions) -> ExitOutcome {
                             "reconnect",
                             &logger,
                             &mut last_error,
-                            &pipeline,
+                            &mut pipeline,
+                            &notify_shared,
                             rec.video_ts_ms,
                         );
                     }
@@ -1354,7 +1508,8 @@ pub fn run_watcher(opts: &WatcherOptions) -> ExitOutcome {
             "exit",
             &logger,
             &mut last_error,
-            &pipeline,
+            &mut pipeline,
+            &notify_shared,
             rec.video_ts_ms,
         );
     }
@@ -1423,6 +1578,86 @@ mod tests {
     use crate::pipeline::test_support::temp_root;
 
     #[test]
+    fn t3s_logger_write_redacts_rtsp_and_query_secrets() {
+        let root = temp_root("t3s_logger_redact");
+        fs::create_dir_all(&root).unwrap();
+        let log_path = root.join("agent.log");
+        let logger = Logger::new(log_path.clone(), 1024 * 1024);
+        logger.info("open failed rtsp://user:Passw0rd!@host/x?token=secret_q end");
+        let content = fs::read_to_string(&log_path).unwrap();
+        assert!(!content.contains("Passw0rd!") && !content.contains("secret_q"), "{content}");
+        assert!(content.contains("rtsp://user:***@host") && content.contains("token=***"), "{content}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn t3s_mk_status_serializes_redacted_source() {
+        let now = 1_800_000_000_000i64;
+        let st = mk_status(
+            123, now - 1000, &iso(now - 1000),
+            "rtsp://alice:StatusPass77@10.0.0.1:554/live?token=StatusTok66&profile=hd",
+            1, 0, &None, &None, true, false, "running", None, now,
+        );
+        let json = serde_json::to_string(&st).unwrap();
+        assert!(!json.contains("StatusPass77") && !json.contains("StatusTok66"), "{json}");
+        assert!(st.source.contains("rtsp://alice:***@10.0.0.1:554") && st.source.contains("profile=hd"), "{}", st.source);
+    }
+
+    #[test]
+    fn t3s_redact_source_text_overlay_does_not_double_mask() {
+        let once = rw_media::capture::redact_source_text("rtsp://u:topsecret@10.0.0.1:554/Streaming?token=tok123&profile=hd");
+        let twice = rw_core::redact::redact_text(&once, &AppConfig::default());
+        assert!(!twice.contains("topsecret") && !twice.contains("tok123"), "{twice}");
+        assert_eq!(twice.matches("***").count(), 2, "{twice}");
+        assert!(twice.contains("rtsp://u:***@10.0.0.1:554/Streaming?") && twice.contains("profile=hd"), "{twice}");
+    }
+
+    #[test]
+    fn t3s_fix1_mk_status_and_write_status_sanitize_error_fields() {
+        let root = temp_root("t3s_fix1_status_write");
+        fs::create_dir_all(&root).unwrap();
+        let now = 1_800_000_000_000i64;
+        let err = "pull failed rtsp://token-only@127.0.0.1:554/ch?token=secret_q and rtsp://user:pw@h/x?token=secret_q";
+        let st = mk_status(7, now, &iso(now), "rtsp://u:pw@h/x", 0, 0, &None, &Some(err.into()), true, false, "error", Some(err.into()), now);
+        let p1 = root.join("mk_status.json");
+        write_status(&p1, &st).unwrap();
+        let f1 = fs::read_to_string(&p1).unwrap();
+        assert!(!f1.contains("token-only") && !f1.contains("secret_q"), "mk_status file leaked: {f1}");
+        assert!(!st.last_error.as_deref().unwrap_or("").contains("token-only") && st.detail.as_deref().unwrap_or("").contains("***"), "{st:?}");
+
+        // 直接绕过构造点调用统一 write_status 出口，也必须兜底净化
+        let raw = StatusFile { source: "rtsp://token-only@127.0.0.1:554/ch?token=secret_q".into(), last_error: Some(err.into()), detail: Some(err.into()), ..Default::default() };
+        let p2 = root.join("raw_status.json");
+        write_status(&p2, &raw).unwrap();
+        let f2 = fs::read_to_string(&p2).unwrap();
+        assert!(!f2.contains("token-only") && !f2.contains("secret_q"), "write_status fallback leaked: {f2}");
+        let raw_ex = LastExitFile { detail: Some(err.into()), ..Default::default() };
+        let p3 = root.join("raw_last_exit.json");
+        write_last_exit(&p3, &raw_ex).unwrap();
+        let f3 = fs::read_to_string(&p3).unwrap();
+        assert!(!f3.contains("token-only") && !f3.contains("secret_q"), "write_last_exit fallback leaked: {f3}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn t3s_fix1_fail_exit_sanitizes_status_and_last_exit_files() {
+        let root = temp_root("t3s_fix1_fail_exit");
+        fs::create_dir_all(&root).unwrap();
+        let logger = Logger::new(root.join("agent.log"), 1024 * 1024);
+        let detail = "open rtsp://token-only@127.0.0.1:554/ch?token=secret_q failed; rtsp://user:pw@h/x?token=secret_q".to_string();
+        let out = fail_exit(&root, &logger, 1_800_000_000_000, "camera_error", 2, detail, 3);
+        let st_json = fs::read_to_string(status_path(&root)).unwrap();
+        let ex_json = fs::read_to_string(last_exit_path(&root)).unwrap();
+        let log_txt = fs::read_to_string(root.join("agent.log")).unwrap();
+        for (label, text) in [("status", &st_json), ("last_exit", &ex_json), ("log", &log_txt)] {
+            assert!(!text.contains("token-only") && !text.contains("secret_q"), "{label} leaked: {text}");
+        }
+        assert!(!out.detail.unwrap_or_default().contains("token-only"), "ExitOutcome detail leaked");
+        assert!(st_json.contains("***"), "expected masks in status.json: {st_json}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn voice_config_hot_reload_fingerprint_bad_yaml_and_retry() {
         use rw_aux::voice::VoiceConfig;
         use std::cell::Cell;
@@ -1470,6 +1705,33 @@ mod tests {
             _ => panic!("修复后应重载成功"),
         }
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn watchdog_tick_stops_recording_under_continuous_detect_errors() {
+        // 模拟主循环 0..350s：gate 不放行 / detect 持续 Err（从不调用 on_detection、不进 detect Ok）
+        let mut rec = RecWatch::default();
+        rec.on_trigger(true, 0.0, 999_000);
+        let recording = true;
+        let mut stop_at: Option<f64> = None;
+        for step in 0..=350 {
+            let now_s = step as f64;
+            if let Some(reason) = tick_recording_stop_reason(&rec, recording, now_s, 300.0, 1000.0) {
+                assert_eq!(reason, "max_seconds");
+                assert_eq!(reason, rec.stop_reason(recording, now_s, 300.0, 1000.0).unwrap());
+                stop_at = Some(now_s);
+                break;
+            }
+            assert!(now_s < 300.0, "未到 max_seconds 不得误停: now_s={now_s}");
+        }
+        assert_eq!(stop_at, Some(300.0), "连续 detect Err 下超过 max_seconds 必产生停止原因");
+        assert_eq!(tick_recording_stop_reason(&rec, false, 500.0, 300.0, 1000.0), None, "已停止后不再触发");
+
+        // hold 空闲看守同样不依赖 detect Ok：20s hold 在无任何检出回调时也会触发
+        let mut rec2 = RecWatch::default();
+        rec2.on_trigger(true, 0.0, 1);
+        assert_eq!(tick_recording_stop_reason(&rec2, true, 19.9, 300.0, 20.0), None);
+        assert_eq!(tick_recording_stop_reason(&rec2, true, 20.0, 300.0, 20.0), Some("hold"));
     }
 
     #[test]
@@ -1666,6 +1928,67 @@ mod tests {
     }
 
     #[test]
+    fn camera_relative_source_resolved_against_root_and_finiteness() {
+        let root = temp_root("rel-source");
+        std::fs::create_dir_all(root.join("videos")).unwrap();
+        std::fs::write(root.join("videos/loop.mp4"), b"dummy").unwrap();
+        let cfg_path = root.join("config.yaml");
+        std::fs::write(&cfg_path, "camera:\n  source: videos/loop.mp4\n").unwrap();
+        let s = load_agent_settings(&root, &cfg_path, None, true, None).unwrap();
+        assert_eq!(s.source.replace('\\', "/"), root.join("videos/loop.mp4").to_string_lossy().replace('\\', "/"));
+
+        std::fs::write(&cfg_path, "camera:\n  source: 'rtsp://127.0.0.1:8554/live'\n").unwrap();
+        let s2 = load_agent_settings(&root, &cfg_path, None, true, None).unwrap();
+        assert_eq!(s2.source, "rtsp://127.0.0.1:8554/live");
+
+        assert!(is_finite_source("images:/tmp/a"));
+        assert!(is_finite_source("ffmpeg:a.mp4"));
+        assert!(!is_finite_source("rtsp://127.0.0.1:8554/test"));
+        assert!(!is_finite_source("videos/loop.mp4"));
+        assert!(!is_finite_source("device:0"));
+
+        std::fs::write(&cfg_path, "camera:\n  source: 'C:\\videos\\abs.mp4'\n").unwrap();
+        let s3 = load_agent_settings(&root, &cfg_path, None, true, None).unwrap();
+        assert_eq!(s3.source, "C:\\videos\\abs.mp4", "Windows 盘符路径不当成 scheme");
+    }
+
+    #[test]
+    fn media_config_from_delegates_to_shared_helper() {
+        let app = AppConfig::default();
+        let a = media_config_from(&app, Path::new("D:/proj")).unwrap();
+        let b = rw_media::media_config_from_app(&app, Path::new("D:/proj")).unwrap();
+        assert_eq!(a.detector.onnx_model, b.detector.onnx_model);
+        assert_eq!(a.snapshot.dir, b.snapshot.dir);
+        assert_eq!(a.record.ffmpeg, b.record.ffmpeg);
+        assert_eq!(a.camera.fps, b.camera.fps);
+    }
+
+    #[test]
+    fn relative_unmounted_video_source_resolves_to_root() {
+        let root = Path::new("D:/t3-unmounted-root");
+        let bare = resolve_local_camera_source(root, "loop.mp4");
+        assert!(Path::new(&bare).is_absolute(), "裸文件名应解析为绝对路径: {bare}");
+        assert_eq!(PathBuf::from(&bare), root.join("loop.mp4"), "文件未挂载也应落在 root 下");
+
+        let rel = resolve_local_camera_source(root, "videos/sub/loop.mkv");
+        assert_eq!(PathBuf::from(&rel), root.join("videos/sub/loop.mkv"));
+
+        assert_eq!(resolve_local_camera_source(root, "rtsp://user:p@h/loop.mp4"), "rtsp://user:p@h/loop.mp4");
+        assert_eq!(resolve_local_camera_source(root, "images:loop.mp4"), "images:loop.mp4");
+        assert_eq!(resolve_local_camera_source(root, "ffmpeg:loop.mp4"), "ffmpeg:loop.mp4");
+        assert_eq!(resolve_local_camera_source(root, "device:loop.mp4"), "device:loop.mp4");
+        assert_eq!(resolve_local_camera_source(root, "C:/abs/loop.mp4"), "C:/abs/loop.mp4");
+    }
+
+    #[test]
+    fn capture_opened_log_line_masks_rtsp_password() {
+        let line = capture_opened_log_line("rtsp://user:topsecret123@192.168.1.64:554/live");
+        assert!(!line.contains("topsecret123"), "日志不能落明文密码: {line}");
+        assert!(line.contains("rtsp://user:***@192.168.1.64:554/live"), "应保留掩码来源便于定位: {line}");
+        assert!(line.contains("capture source opened:"));
+    }
+
+    #[test]
     fn voice_and_heartbeat_settings_parse_and_wire() {
         use rw_aux::voice::{should_speak_alert, VoiceConfig};
         let root = temp_root("aux-settings");
@@ -1818,10 +2141,64 @@ mod desired_state_tests {
         assert_ne!(ob.get(id_rec).unwrap().unwrap().status, OutboxStatus::Pending);
 
         fs::remove_file(format!("{}.recording", mp4.display())).unwrap();
+        // 补齐 Recorder::stop 正常收尾标记 .ready（代表已完成 moov 落盘的可播录像）
+        fs::write(format!("{}.ready", mp4.display()), b"bytes=14").unwrap();
         let id_ok = ob.enqueue("wecom_bot", None, &p_rec, rw_core::now_ms()).unwrap().unwrap();
         process_due_once(&ob, &notify, mock.clone(), &logger).unwrap();
         assert_eq!(mock.multipart_calls.load(Ordering::SeqCst), 1, "有效视频上传发送一次");
         assert_eq!(ob.get(id_ok).unwrap().unwrap().status, OutboxStatus::Delivered);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn outbox_worker_rejects_unfinalized_mp4_with_stale_recording_and_terminal_no_retry() {
+        use rw_core::config::NotifyConfig;
+        use rw_core::outbox::{Outbox, OutboxSettings, OutboxStatus};
+        use std::sync::atomic::AtomicUsize;
+        let root = temp_root("outbox_no_ready_guard");
+        fs::create_dir_all(&root).unwrap();
+        let ob = Outbox::open_in_memory_with_settings(OutboxSettings::default()).unwrap();
+
+        // 非空 mp4 + 残留 .recording（mtime 已 120s 前、过期不再 active）+ 无 .ready
+        let stale_mp4 = root.join("stale.mp4");
+        fs::write(&stale_mp4, b"partial-mp4-no-moov").unwrap();
+        let stale_rec = format!("{}.recording", stale_mp4.display());
+        fs::write(&stale_rec, b"started").unwrap();
+        let old = std::time::SystemTime::now() - Duration::from_secs(120);
+        std::fs::File::options().write(true).open(&stale_rec).unwrap().set_modified(old).unwrap();
+
+        // 只有非空 mp4、无任何 sidecar / .ready
+        let bare_mp4 = root.join("bare.mp4");
+        fs::write(&bare_mp4, b"orphan-mp4").unwrap();
+
+        let mut ids = Vec::new();
+        for (i, p) in [&stale_mp4, &bare_mp4].iter().enumerate() {
+            let payload = serde_json::json!({
+                "kind": "video", "text": format!("房间录像{i}"), "video_path": p.to_string_lossy(),
+                "snapshot_path": null, "severity": "event", "ts_ms": 100 + i as i64
+            }).to_string();
+            ids.push(ob.enqueue("wecom_bot", None, &payload, rw_core::now_ms()).unwrap().unwrap());
+        }
+
+        let mock = Arc::new(OutboxMockTransport {
+            json_calls: AtomicUsize::new(0), multipart_calls: AtomicUsize::new(0), form_calls: AtomicUsize::new(0),
+        });
+        let mut notify = NotifyConfig::default();
+        notify.wecom_bot.webhook = "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=abc123".into();
+        notify.wecom_bot.send_video = true;
+        let logger = Logger::new(root.join("agent.log"), 1024 * 1024);
+
+        process_due_once(&ob, &notify, mock.clone(), &logger).unwrap();
+        assert_eq!(mock.total(), 0, "缺 .ready 的半成品录像绝不外发");
+        for id in &ids {
+            let item = ob.get(*id).unwrap().unwrap();
+            assert_eq!(item.status, OutboxStatus::FailedPermanent, "应标记永久跳过终态: {}", item.last_error);
+            assert!(item.last_error.contains(".ready"), "失败原因应指出缺 .ready: {}", item.last_error);
+        }
+        // 终态后未来时间也不再被 due 取出、不再重试
+        assert!(ob.due(rw_core::now_ms() + 3_600_000, 10).unwrap().is_empty());
+        process_due_once(&ob, &notify, mock.clone(), &logger).unwrap();
+        assert_eq!(mock.total(), 0);
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -1886,5 +2263,160 @@ mod desired_state_tests {
         assert!(!fire(true, now_s, &mut last_trigger, &mut t));
         now_s += 0.5;
         assert!(fire(true, now_s, &mut last_trigger, &mut t), "人离开后再进入且过冷却必须能触发");
+    }
+}
+
+
+#[cfg(test)]
+mod notify_t2_tests {
+    use super::*;
+    use crate::pipeline::test_support::*;
+    use rw_core::outbox::{OutboxSettings, OutboxStatus};
+    use std::sync::atomic::AtomicUsize;
+
+    struct CountingT {
+        calls: AtomicUsize,
+    }
+    impl Transport for CountingT {
+        fn post_json(&self, _u: &str, _b: &Value, _t: u64) -> Result<rw_core::notify::HttpResponse, String> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(rw_core::notify::HttpResponse { status: 200, body: r#"{"errcode":0}"#.into() })
+        }
+        fn post_form(&self, _u: &str, _f: &[(String, String)], _t: u64) -> Result<rw_core::notify::HttpResponse, String> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(rw_core::notify::HttpResponse { status: 200, body: "ok".into() })
+        }
+        fn post_multipart(&self, _u: &str, _f: &str, _fn: &str, _ct: &str, _d: &[u8], _t: u64) -> Result<rw_core::notify::HttpResponse, String> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(rw_core::notify::HttpResponse { status: 200, body: r#"{"errcode":0,"media_id":"m"}"#.into() })
+        }
+    }
+
+    #[test]
+    fn process_due_once_skips_disabled_or_events_off_before_video_check() {
+        let root = temp_root("skip_disabled");
+        fs::create_dir_all(&root).unwrap();
+        let ob = Outbox::open_in_memory_with_settings(OutboxSettings::default()).unwrap();
+        let now = rw_core::now_ms();
+        let id_disabled_ch = ob.enqueue("wecom_bot", None, r#"{"text":"hi"}"#, now).unwrap().unwrap();
+        // 录像文件不存在：若先查视频会落 failed_permanent，先查开关则应为 expired
+        let missing_vid = serde_json::json!({"kind":"video","text":"v","video_path": root.join("no.mp4").to_string_lossy()}).to_string();
+        let id_events_off_vid = ob.enqueue("wecom_bot", None, &missing_vid, now).unwrap().unwrap();
+        let id_wx_off = ob.enqueue("wxpusher", None, r#"{"text":"wx"}"#, now).unwrap().unwrap();
+
+        let mut notify = NotifyConfig::default();
+        notify.channels = Some(vec!["wecom_bot".into(), "wxpusher".into()]);
+        notify.wecom_bot.events = false; // wecom events=false
+        notify.wxpusher.events = true;   // wxpusher 在 channels 里但 wx 文本项想测 channels 去除 → 另测
+        // id_disabled_ch 用单独一轮：先把 channels 只留 wxpusher，wecom events=true，验证不在 effective_channels 也跳过
+        let mut notify1 = notify.clone();
+        notify1.channels = Some(vec!["wxpusher".into()]);
+        notify1.wecom_bot.events = true;
+        notify1.wxpusher.events = false;
+        // 第一轮：channels=[wxpusher]（wecom 被移除）、wecom events=true、wxpusher events=false
+        let mock = Arc::new(CountingT { calls: AtomicUsize::new(0) });
+        let logger = Logger::new(root.join("agent.log"), 1024 * 1024);
+        let n = process_due_once(&ob, &notify1, mock.clone(), &logger).unwrap();
+        assert_eq!(n, 3, "三条被跳过项都计入返回处理数");
+        assert_eq!(mock.calls.load(Ordering::SeqCst), 0, "被禁用/events=false 项绝不发 HTTP");
+        for id in [id_disabled_ch, id_events_off_vid, id_wx_off] {
+            let item = ob.get(id).unwrap().unwrap();
+            assert_eq!(item.status, OutboxStatus::Expired, "id={id} 应为 skipped→expired: {}", item.last_error);
+            assert_eq!(item.attempts, 0);
+            assert!(item.last_error.contains("disabled") || item.last_error.contains("events=false"), "{}", item.last_error);
+        }
+        assert!(ob.due(rw_core::now_ms() + 60_000, 10).unwrap().is_empty(), "expired 不再被 due 取出");
+
+        // 恢复全部开启后也不会重投已 expired 项
+        let n2 = process_due_once(&ob, &NotifyConfig::default(), mock.clone(), &logger).unwrap();
+        assert_eq!(n2, 0);
+        assert_eq!(mock.calls.load(Ordering::SeqCst), 0);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn notify_config_hot_reload_poll_state_machine() {
+        use std::cell::Cell;
+        let dir = temp_root("notify_hot_reload");
+        fs::create_dir_all(&dir).unwrap();
+        let main = dir.join("config.yaml");
+        let local = dir.join("config.local.yaml");
+        fs::write(&main, "notify:\n  channels: ['wecom_bot']\n").unwrap();
+        let mut state = NotifyReloadState::default();
+        let calls = Cell::new(0usize);
+        let mut loader = || {
+            calls.set(calls.get() + 1);
+            let app = rw_core::load_config_with_root(&main, Some(&dir))?;
+            Ok(app.notify)
+        };
+
+        match poll_notify_config(&main, &mut state, &mut loader) {
+            NotifyReloadEvent::Changed(c) => assert_eq!(c.channels, Some(vec!["wecom_bot".to_string()])),
+            other => panic!("首次应 Changed: {:?}", std::mem::discriminant(&other)),
+        }
+        assert!(matches!(poll_notify_config(&main, &mut state, &mut loader), NotifyReloadEvent::Unchanged));
+        assert_eq!(calls.get(), 1, "指纹不变不调用 loader");
+
+        fs::write(&local, "notify:\n  channels: []\n").unwrap();
+        match poll_notify_config(&main, &mut state, &mut loader) {
+            NotifyReloadEvent::Changed(c) => assert_eq!(c.channels, Some(vec![])),
+            _ => panic!("local 变更应 Changed"),
+        }
+        assert!(matches!(poll_notify_config(&main, &mut state, &mut loader), NotifyReloadEvent::Unchanged), "last_good_fp 已更新");
+
+        fs::write(&local, "notify:\n  channels: [unclosed-bad-yaml\n").unwrap();
+        match poll_notify_config(&main, &mut state, &mut loader) {
+            NotifyReloadEvent::Failed(e) => assert!(!e.is_empty()),
+            _ => panic!("坏 YAML 应 Failed"),
+        }
+        assert!(matches!(poll_notify_config(&main, &mut state, &mut loader), NotifyReloadEvent::SkippedFailed), "相同坏指纹只报一次错");
+        assert_eq!(calls.get(), 3, "首次 + local 变更 + 坏文件各一次 loader，坏指纹不重复调用");
+
+        fs::write(&local, "notify:\n  channels: ['webhook']\n").unwrap();
+        match poll_notify_config(&main, &mut state, &mut loader) {
+            NotifyReloadEvent::Changed(c) => assert_eq!(c.channels, Some(vec!["webhook".to_string()])),
+            _ => panic!("修复后指纹变化应恢复 Changed"),
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn policy_out(ts: i64) -> rw_core::policy::PolicyOutput {
+        let sig = rw_core::policy::EnterSignal {
+            ts_ms: ts, kind: rw_vision::PersonKind::Stranger, name: None, cluster: None,
+            hits: 1, person_id: None, snapshot_path: None, video_path: None,
+        };
+        rw_core::policy::compose_enter(&sig)
+    }
+
+    #[test]
+    fn shared_notify_handle_and_set_notify_switch_fanout_live() {
+        let root = temp_root("shared_notify");
+        let shared: SharedNotifyConfig = Arc::new(std::sync::RwLock::new(NotifyConfig::default()));
+        let mut p = Pipeline::with_parts(parts(&root, false, "alert", FakeRecognizer::new(vec![])));
+
+        {
+            let mut c = shared.write().unwrap();
+            c.channels = Some(vec!["wecom_bot".into()]);
+        }
+        p.set_notify(shared.read().unwrap().clone());
+        let (_, _, e1) = p.persist_output(&policy_out(10_000_000), 10_000_000, None, None).unwrap();
+        assert_eq!(e1.len(), 1);
+        assert_eq!(p.outbox().get(e1[0]).unwrap().unwrap().channel, "wecom_bot");
+        let pending_after_1 = p.outbox().len_pending().unwrap();
+
+        // 运行中改为空 channels → 后续 persist_output 立即不再入队
+        shared.write().unwrap().channels = Some(vec![]);
+        p.set_notify(shared.read().unwrap().clone());
+        let (ev2, _, e2) = p.persist_output(&policy_out(20_000_000), 20_000_000, None, None).unwrap();
+        assert!(e2.is_empty(), "channels 空时不入 outbox");
+        assert!(rw_core::EventStore::new(p.outbox().db().clone()).get(ev2).unwrap().is_some());
+        assert_eq!(p.outbox().len_pending().unwrap(), pending_after_1);
+
+        // 再热切换为新渠道集合 webhook → 后续入队只走 webhook
+        shared.write().unwrap().channels = Some(vec!["webhook".into()]);
+        p.set_notify(shared.read().unwrap().clone());
+        let (_, _, e3) = p.persist_output(&policy_out(30_000_000), 30_000_000, None, None).unwrap();
+        assert_eq!(e3.len(), 1);
+        assert_eq!(p.outbox().get(e3[0]).unwrap().unwrap().channel, "webhook");
     }
 }

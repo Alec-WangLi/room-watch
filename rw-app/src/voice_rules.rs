@@ -16,6 +16,8 @@ pub fn normalize_kind(kind: &str) -> String {
     match kind.trim() {
         "owner_enter" | "owner" => "owner".to_string(),
         "known_enter" | "known" => "known".to_string(),
+        "family_enter" | "family" => "family".to_string(),
+        "guest_enter" | "guest" => "guest".to_string(),
         "stranger_enter" | "stranger" => "stranger".to_string(),
         other => other.to_string(),
     }
@@ -73,7 +75,7 @@ pub fn parse_rule(v: &Value) -> Option<VoiceRule> {
     let kind = match raw_kind.as_deref().filter(|s| !s.is_empty()) {
         Some(s) => {
             let n = normalize_kind(s);
-            if matches!(n.as_str(), "owner" | "known" | "stranger") { Some(n) } else { return None }
+            if matches!(n.as_str(), "owner" | "family" | "guest" | "known" | "stranger") { Some(n) } else { return None }
         }
         None => None,
     };
@@ -199,6 +201,8 @@ pub fn voice_rule_match_score(r: &VoiceRule, id: &VoiceIdentity) -> Option<i32> 
 fn render_text(template: &str, id: &VoiceIdentity, norm_kind: &str) -> String {
     let name_fb = match norm_kind {
         "owner" => "家人",
+        "family" => "家人",
+        "guest" => "访客",
         "known" => "朋友",
         "stranger" => "陌生人",
         _ => "朋友",
@@ -206,6 +210,8 @@ fn render_text(template: &str, id: &VoiceIdentity, norm_kind: &str) -> String {
     let name = id.name.map(str::trim).filter(|s| !s.is_empty()).unwrap_or(name_fb);
     let kind_label = match norm_kind {
         "owner" => "本人",
+        "family" => "家人",
+        "guest" => "访客",
         "known" => "熟人",
         "stranger" => "陌生人",
         _ => "访客",
@@ -226,6 +232,14 @@ pub fn resolve_voice_decision(cfg: &VoiceRuleSet, id: &VoiceIdentity) -> VoiceDe
         .unwrap_or_else(|| cfg.cooldown_seconds.max(0.0).round() as u64);
     let enabled = if !cfg.enabled {
         false
+    } else if norm_kind == "family" {
+        // 家人：任一匹配规则显式 enabled:true 且最高优先级组内无 enabled:false 才播
+        let has_explicit_enabled = matches.iter().any(|m| m.1.enabled == Some(true));
+        let top_disabled = matches
+            .first()
+            .map(|(top, _)| matches.iter().take_while(|m| m.0 == *top).any(|m| m.1.enabled == Some(false)))
+            .unwrap_or(false);
+        has_explicit_enabled && !top_disabled
     } else if let Some((top, _)) = matches.first() {
         !matches.iter().take_while(|m| m.0 == *top).any(|m| m.1.enabled == Some(false))
     } else {
@@ -273,14 +287,14 @@ pub struct RuleSelector {
 
 pub fn build_selector(name: Option<&str>, kind: &str, cluster_id: Option<i64>) -> Result<RuleSelector, String> {
     let kn = normalize_kind(kind);
-    if !matches!(kn.as_str(), "owner" | "known" | "stranger") {
+    if !matches!(kn.as_str(), "owner" | "family" | "guest" | "known" | "stranger" | "ignored" | "blocked") {
         return Err(format!("不支持的身份类别：{kind}"));
     }
     if let Some(n) = name.map(str::trim).filter(|s| !s.is_empty()) {
         return Ok(RuleSelector { name: Some(n.to_string()), kind: kn, cluster_id: None });
     }
     let cid = cluster_id.ok_or_else(|| "无名人物语音规则需要提供 cluster_id".to_string())?;
-    Ok(RuleSelector { name: None, kind: "stranger".to_string(), cluster_id: Some(cid) })
+    Ok(RuleSelector { name: None, kind: kn, cluster_id: Some(cid) })
 }
 
 pub fn rule_matches_selector(v: &Value, sel: &RuleSelector) -> bool {
@@ -368,7 +382,7 @@ pub fn migrate_rules_for_rename(raw: &[Value], old_name: &str, new_name: &str) -
     (out, count)
 }
 
-pub fn migrate_rules_for_merge(raw: &[Value], source_name: &str, target_name: &str) -> Vec<Value> {
+pub fn migrate_rules_for_merge(raw: &[Value], source_name: &str, target_name: &str, target_kind: &str) -> Vec<Value> {
     let mut existing_target_keys: HashSet<String> = HashSet::new();
     for v in raw {
         if map_get(v, "name").and_then(|x| x.as_str()) == Some(target_name) {
@@ -376,16 +390,18 @@ pub fn migrate_rules_for_merge(raw: &[Value], source_name: &str, target_name: &s
             existing_target_keys.insert(k);
         }
     }
+    let target_key = normalize_kind(target_kind);
     let mut out = Vec::with_capacity(raw.len());
     for v in raw {
         if map_get(v, "name").and_then(|x| x.as_str()) == Some(source_name) {
             let mut item = v.clone();
             if let Some(m) = item.as_mapping_mut() {
                 m.insert(Value::String("name".into()), Value::String(target_name.to_string()));
+                m.insert(Value::String("kind".into()), Value::String(target_kind.to_string()));
             }
-            let key = map_get(&item, "kind").and_then(|x| x.as_str()).map(normalize_kind).unwrap_or_default();
+            let key = map_get(&item, "kind").and_then(|x| x.as_str()).map(normalize_kind).unwrap_or_else(|| target_key.clone());
             if existing_target_keys.contains(&key) {
-                continue; // 目标已有同 key 专属规则，丢弃源冗余规则
+                continue; // 目标已有同 kind 专属规则，丢弃源冗余规则（按目标真实 kind 去重）
             }
             existing_target_keys.insert(key);
             out.push(item);
@@ -581,11 +597,18 @@ pub fn build_voice_rule_view(
         .collect();
     let default_text = resolve_voice_decision(&default_set, &id).text;
 
+    // family 开关初值与运行时 resolve_voice_decision 同口径（默认 false，显式 enabled:true 才 true），避免只改文案误写 enabled:true 开播
+    let view_enabled = if sel.kind == "family" {
+        resolve_voice_decision(&base, &id).enabled
+    } else {
+        explicit.as_ref().and_then(|r| r.enabled).unwrap_or(true)
+    };
+
     Ok(PersonVoiceRuleView {
         is_override: explicit_raw.is_some(),
         text: explicit.as_ref().map(|r| r.text.clone()).unwrap_or_default(),
         cooldown_seconds: explicit.as_ref().and_then(|r| r.cooldown_seconds),
-        enabled: explicit.as_ref().and_then(|r| r.enabled).unwrap_or(true),
+        enabled: view_enabled,
         effective_text,
         default_text,
     })
@@ -645,5 +668,156 @@ mod tests {
             .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp")).collect();
         assert!(tmp.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn vr_cfg(yaml: &str) -> VoiceRuleSet {
+        let v: Value = serde_yaml::from_str(yaml).unwrap();
+        VoiceRuleSet::from_voice_value(Some(&v))
+    }
+
+    #[test]
+    fn t4_voice_rules_family_guest_selector_and_ignored_blocked_views() {
+        assert_eq!(normalize_kind("family_enter"), "family");
+        assert_eq!(normalize_kind("guest_enter"), "guest");
+
+        let sel_f = build_selector(Some("妈妈"), "family", None).unwrap();
+        assert_eq!((sel_f.name.as_deref(), sel_f.kind.as_str(), sel_f.cluster_id), (Some("妈妈"), "family", None));
+        let sel_g = build_selector(None, "guest", Some(7)).unwrap();
+        assert_eq!((sel_g.name.as_deref(), sel_g.kind.as_str(), sel_g.cluster_id), (None, "guest", Some(7)));
+        let sel_s = build_selector(None, "stranger", Some(7)).unwrap();
+        assert_eq!(sel_s.kind, "stranger");
+        assert!(build_selector(Some("已忽"), "ignored", None).is_ok());
+        assert!(build_selector(None, "ignored", Some(8)).is_ok());
+        assert!(build_selector(Some("已拉"), "blocked", None).is_ok());
+        assert!(build_selector(None, "blocked", Some(9)).is_ok());
+        assert!(build_selector(Some("x"), "alien", None).is_err());
+
+        let app = AppConfig::default();
+        for (name, kind, cid) in [
+            (Some("已忽略甲".to_string()), "ignored", None),
+            (None, "ignored", Some(11)),
+            (Some("已拉黑甲".to_string()), "blocked", None),
+            (None, "blocked", Some(12)),
+        ] {
+            assert!(build_voice_rule_view(&app, name.as_deref(), kind, cid).is_ok(), "view kind={kind} name={name:?}");
+        }
+        assert!(build_voice_rule_view(&app, Some("妈妈"), "family", None).is_ok());
+        assert!(build_voice_rule_view(&app, Some("小陈"), "guest", None).is_ok());
+    }
+
+    #[test]
+    fn t4_dual_impl_consistency_table() {
+        let cases: Vec<(&str, Option<&str>, Option<i64>, &str, bool, &str)> = vec![
+            ("owner_enter", None, None, "enabled: true\ntext: '默认 {name} {kind}'\nrules: []\n", true, "默认 家人 本人"),
+            ("owner_enter", Some("爸爸"), None, "enabled: true\ntext: 默认\nrules:\n  - {name: 爸爸, kind: owner, text: '欢迎{name}', enabled: true}\n", true, "欢迎爸爸"),
+            ("family_enter", None, None, "enabled: true\ntext: '默认 {name} {kind}'\nrules: []\n", false, "默认 家人 家人"),
+            ("family_enter", Some("妈妈"), None, "enabled: true\ntext: 默认\nrules:\n  - {kind: family, text: '类别 {name} {kind}'}\n", false, "类别 妈妈 家人"),
+            ("family_enter", None, None, "enabled: true\ntext: 默认\nrules:\n  - {kind: family, text: '类别 {name}', enabled: true}\n", true, "类别 家人"),
+            ("family_enter", Some("妈妈"), None, "enabled: true\ntext: 默认\nrules:\n  - {kind: family, text: '类别', enabled: true}\n  - {name: 妈妈, kind: family, text: '专属', enabled: false}\n", false, "类别"),
+            ("family_enter", Some("妈妈"), None, "enabled: true\ntext: 默认\nrules:\n  - {name: 妈妈, kind: family, text: 'A', enabled: true}\n  - {name: 妈妈, kind: family, text: 'B', enabled: false}\n", false, "A"),
+            ("family_enter", None, Some(9), "enabled: true\ntext: 默认\nrules:\n  - {cluster_id: 9, kind: family, text: '簇家人 {kind}', enabled: true}\n", true, "簇家人 家人"),
+            ("guest_enter", None, None, "enabled: true\ntext: '{name}（{kind}）'\nrules: []\n", true, "访客（访客）"),
+            ("guest", Some("小陈"), None, "enabled: true\ntext: '默认 {name} {kind}'\nrules:\n  - {kind: guest, text: '来客 {name} {kind}', enabled: false}\n", false, "默认 小陈 访客"),
+            ("known_enter", None, None, "enabled: true\ntext: '{name}（{kind}）'\nrules: []\n", true, "朋友（熟人）"),
+            ("stranger_enter", None, None, "enabled: true\ntext: '{name}（{kind}）'\nrules: []\n", true, "陌生人（陌生人）"),
+            ("family_enter", None, None, "enabled: false\ntext: '默认 {name}'\nrules:\n  - {kind: family, text: '家人', enabled: true}\n", false, "家人"),
+        ];
+        for (kind, name, cid, yaml, exp_en, exp_text) in cases {
+            let set = vr_cfg(yaml);
+            let d = resolve_voice_decision(&set, &VoiceIdentity { kind, name, cluster_id: cid, hits: 2 });
+            assert_eq!(d.enabled, exp_en, "kind={kind} name={name:?} yaml={yaml}");
+            assert_eq!(d.text, exp_text, "kind={kind} name={name:?} yaml={yaml}");
+        }
+        let parsed = vr_cfg(r#"rules:
+  - {kind: family, text: 家}
+  - {kind: guest, text: 客}
+  - {kind: blocked, text: 拉}
+  - {kind: ignored, text: 忽}
+  - {kind: alien, text: 外}
+"#);
+        assert_eq!(parsed.rules.len(), 2, "只放行 family/guest，拒绝 blocked/ignored/alien");
+    }
+
+    #[test]
+    fn t4_fix1_family_enabled_all_matches_true_and_top_disabled() {
+        let yaml1 = r#"enabled: true
+text: 默认
+rules:
+  - kind: family
+    text: 类别文案
+    enabled: true
+  - name: 妈妈
+    text: 妈妈文案
+"#;
+        let id = VoiceIdentity { kind: "family_enter", name: Some("妈妈"), cluster_id: None, hits: 1 };
+        let cfg1 = vr_cfg(yaml1);
+        let d1 = resolve_voice_decision(&cfg1, &id);
+        assert!(d1.enabled, "低优先级 enabled:true 且高分组无 false 时 family 应播");
+        assert_eq!(d1.text, "妈妈文案");
+
+        let yaml2 = r#"enabled: true
+text: 默认
+rules:
+  - kind: family
+    text: 类别文案
+    enabled: true
+  - name: 妈妈
+    text: 妈妈静音
+    enabled: false
+  - name: 妈妈
+    text: 妈妈文案
+"#;
+        let cfg2 = vr_cfg(yaml2);
+        let d2 = resolve_voice_decision(&cfg2, &id);
+        assert!(!d2.enabled, "最高优先级组含 enabled:false 时 family 不播");
+        assert_eq!(d2.text, "妈妈文案", "禁用规则文本不参与选择，回退到未禁用的妈妈文案");
+
+        let mut cfg3_off = vr_cfg(yaml1);
+        cfg3_off.enabled = false;
+        assert!(!resolve_voice_decision(&cfg3_off, &id).enabled);
+    }
+
+    #[test]
+    fn t4_fix1_family_view_enabled_matches_runtime_decision() {
+        fn app_with_voice(yaml: &str) -> AppConfig {
+            let mut app = AppConfig::default();
+            app.voice = Some(serde_yaml::from_str(yaml).unwrap());
+            app
+        }
+        // 1) 有名 family selector：无规则 / enabled:None / enabled:true
+        let app_none = app_with_voice("enabled: true\ntext: 默认\nrules: []\n");
+        let v1 = build_voice_rule_view(&app_none, Some("妈妈"), "family", None).unwrap();
+        assert!(!v1.enabled, "family 有名无规则 view.enabled 应为 false");
+
+        let app_unset = app_with_voice("enabled: true\ntext: 默认\nrules:\n  - {name: 妈妈, kind: family, text: '妈妈专属'}\n");
+        let v2 = build_voice_rule_view(&app_unset, Some("妈妈"), "family", None).unwrap();
+        assert!(!v2.enabled, "family 规则 enabled:None 时 view.enabled 应为 false");
+
+        let app_true = app_with_voice("enabled: true\ntext: 默认\nrules:\n  - {name: 妈妈, kind: family, text: '妈妈专属', enabled: true}\n");
+        let v3 = build_voice_rule_view(&app_true, Some("妈妈"), "family", None).unwrap();
+        assert!(v3.enabled, "family 规则 enabled:true 时 view.enabled 应为 true");
+
+        // 规则禁用导致运行时不播 → view.enabled 也为 false
+        let app_disabled = app_with_voice("enabled: true\ntext: 默认\nrules:\n  - {kind: family, text: '类别', enabled: true}\n  - {name: 妈妈, kind: family, text: '专属', enabled: false}\n");
+        let v3b = build_voice_rule_view(&app_disabled, Some("妈妈"), "family", None).unwrap();
+        assert!(!v3b.enabled, "family 被禁用规则压顶时 view.enabled 应为 false");
+
+        // 2) 无名 family selector（cluster_id）：无规则 / enabled:None / enabled:true
+        let u1 = build_voice_rule_view(&app_none, None, "family", Some(77)).unwrap();
+        assert!(!u1.enabled, "family 无名无规则 view.enabled 应为 false");
+
+        let app_u_unset = app_with_voice("enabled: true\ntext: 默认\nrules:\n  - {cluster_id: 77, kind: family, text: '簇家人'}\n");
+        let u2 = build_voice_rule_view(&app_u_unset, None, "family", Some(77)).unwrap();
+        assert!(!u2.enabled, "family 无名规则 enabled:None 时 view.enabled 应为 false");
+
+        let app_u_true = app_with_voice("enabled: true\ntext: 默认\nrules:\n  - {cluster_id: 77, kind: family, text: '簇家人', enabled: true}\n");
+        let u3 = build_voice_rule_view(&app_u_true, None, "family", Some(77)).unwrap();
+        assert!(u3.enabled, "family 无名规则 enabled:true 时 view.enabled 应为 true");
+
+        // 非 family kind 保持原 view.enabled 行为（无规则或未填 enabled 默认 true）
+        let g = build_voice_rule_view(&app_none, Some("小陈"), "guest", None).unwrap();
+        assert!(g.enabled, "非 family kind view.enabled 默认 true 不变");
+        let g2 = build_voice_rule_view(&app_with_voice("enabled: true\ntext: 默认\nrules:\n  - {name: 小陈, kind: guest, text: '客'}\n"), Some("小陈"), "guest", None).unwrap();
+        assert!(g2.enabled, "非 family kind 规则未填 enabled 时 view.enabled 仍默认 true");
     }
 }

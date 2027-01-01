@@ -32,7 +32,7 @@ fn emb_blob(seed: usize) -> Vec<f32> {
 }
 
 fn tpl(name: &str, kind: &str, seed: usize, variant: &str) -> TemplateEntry {
-    TemplateEntry { name: name.into(), kind: kind.into(), variant: variant.into(), emb: emb_blob(seed) }
+    TemplateEntry { name: name.into(), kind: kind.into(), variant: variant.into(), emb: emb_blob(seed), cluster_id: None, person_id: None, embedding_id: None }
 }
 
 fn save_templates(st: &AppState, templates: Vec<TemplateEntry>) {

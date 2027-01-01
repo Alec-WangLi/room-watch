@@ -334,16 +334,18 @@ impl StrangerIndex {
     }
 
     fn store_reps(&self, cluster_id: i64, reps: &[(Embedding, f32)]) -> Result<(), String> {
-        self.conn
-            .execute("DELETE FROM cluster_reps WHERE cluster_id=?1", params![cluster_id])
+        Self::store_reps_on(&self.conn, cluster_id, reps)
+    }
+
+    fn store_reps_on(conn: &Connection, cluster_id: i64, reps: &[(Embedding, f32)]) -> Result<(), String> {
+        conn.execute("DELETE FROM cluster_reps WHERE cluster_id=?1", params![cluster_id])
             .map_err(e2s)?;
         for (i, (rv, rq)) in reps.iter().enumerate() {
-            self.conn
-                .execute(
-                    "INSERT INTO cluster_reps(cluster_id, idx, vec, quality) VALUES(?1, ?2, ?3, ?4)",
-                    params![cluster_id, i as i64, vec_to_blob(rv), rq],
-                )
-                .map_err(e2s)?;
+            conn.execute(
+                "INSERT INTO cluster_reps(cluster_id, idx, vec, quality) VALUES(?1, ?2, ?3, ?4)",
+                params![cluster_id, i as i64, vec_to_blob(rv), rq],
+            )
+            .map_err(e2s)?;
         }
         Ok(())
     }
@@ -517,10 +519,12 @@ impl StrangerIndex {
         self.name_person_as(person_id, "known", name)
     }
 
-    /// 把人物置为指定身份（`known` / `owner`）并写入称呼。
+    /// 把人物置为指定身份（`owner` / `family` / `guest` / `known`）并写入称呼。
     pub fn name_person_as(&mut self, person_id: i64, kind: &str, name: &str) -> Result<(), String> {
         let k = match kind {
             "owner" => "owner",
+            "family" => "family",
+            "guest" => "guest",
             "known" => "known",
             other => return Err(format!("不支持的人物身份：{other}")),
         };
@@ -557,8 +561,9 @@ impl StrangerIndex {
     }
 
     pub fn split(&mut self, embedding_id: i64) -> Result<i64, String> {
-        let row: Option<(i64, Option<i64>, Vec<u8>, f32, Option<String>, i64)> = self
-            .conn
+        // 整个拆分在同一事务内完成：任一步失败整体回滚，不留部分迁移的 DB 状态或临时 person
+        let tx = self.conn.unchecked_transaction().map_err(e2s)?;
+        let row: Option<(i64, Option<i64>, Vec<u8>, f32, Option<String>, i64)> = tx
             .query_row(
                 "SELECT person_id, cluster_id, vec, quality, face_path, created_at FROM embeddings WHERE id=?1",
                 params![embedding_id],
@@ -571,30 +576,26 @@ impl StrangerIndex {
         let old_cid = old_cid.ok_or("embedding has no cluster")?;
         let emb = blob_to_emb(&vec_blob);
 
-        self.conn
-            .execute("INSERT INTO persons(kind, name, created_at) VALUES('stranger', NULL, ?1)", params![created_at])
+        tx.execute("INSERT INTO persons(kind, name, created_at) VALUES('stranger', NULL, ?1)", params![created_at])
             .map_err(e2s)?;
-        let new_pid = self.conn.last_insert_rowid();
-        self.conn
-            .execute(
-                "INSERT INTO clusters(person_id, centroid, best_face_path, best_quality, first_seen, last_seen, hits, last_hit_at, prompted_at)
-                 VALUES(?1, ?2, ?3, ?4, ?5, ?5, 1, ?5, NULL)",
-                params![new_pid, vec_to_blob(&emb), face_path, quality, created_at],
-            )
-            .map_err(e2s)?;
-        let new_cid = self.conn.last_insert_rowid();
-        self.store_reps(new_cid, &[(emb, quality)])?;
-        self.conn
-            .execute(
-                "UPDATE embeddings SET cluster_id=?1, person_id=?2 WHERE id=?3",
-                params![new_cid, new_pid, embedding_id],
-            )
-            .map_err(e2s)?;
+        let new_pid = tx.last_insert_rowid();
+        tx.execute(
+            "INSERT INTO clusters(person_id, centroid, best_face_path, best_quality, first_seen, last_seen, hits, last_hit_at, prompted_at)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?5, 1, ?5, NULL)",
+            params![new_pid, vec_to_blob(&emb), face_path, quality, created_at],
+        )
+        .map_err(e2s)?;
+        let new_cid = tx.last_insert_rowid();
+        Self::store_reps_on(&tx, new_cid, &[(emb, quality)])?;
+        tx.execute(
+            "UPDATE embeddings SET cluster_id=?1, person_id=?2 WHERE id=?3",
+            params![new_cid, new_pid, embedding_id],
+        )
+        .map_err(e2s)?;
 
         // 重建旧簇代表集与质心（排除已迁走的 embedding）
         let remaining: Vec<(Vec<u8>, f32, Option<String>)> = {
-            let mut stmt = self
-                .conn
+            let mut stmt = tx
                 .prepare("SELECT vec, quality, face_path FROM embeddings WHERE cluster_id=?1 ORDER BY quality DESC, id ASC")
                 .map_err(e2s)?;
             let rows = stmt
@@ -607,10 +608,14 @@ impl StrangerIndex {
             v
         };
         if remaining.is_empty() {
-            self.store_reps(old_cid, &[])?;
-            self.conn
-                .execute("DELETE FROM clusters WHERE id=?1", params![old_cid])
+            Self::store_reps_on(&tx, old_cid, &[])?;
+            tx.execute("DELETE FROM clusters WHERE id=?1", params![old_cid])
                 .map_err(e2s)?;
+            tx.execute(
+                "DELETE FROM persons WHERE id=?1 AND NOT EXISTS (SELECT 1 FROM clusters WHERE person_id=?1)",
+                params![old_pid],
+            )
+            .map_err(e2s)?;
         } else {
             let reps: Vec<(Embedding, f32)> = remaining
                 .iter()
@@ -618,9 +623,8 @@ impl StrangerIndex {
                 .map(|(b, q, _)| (blob_to_emb(b), *q))
                 .collect();
             let centroid = Self::recompute_centroid(&reps);
-            self.store_reps(old_cid, &reps)?;
-            let (cur_q, cur_path, locked): (f32, Option<String>, bool) = self
-                .conn
+            Self::store_reps_on(&tx, old_cid, &reps)?;
+            let (cur_q, cur_path, locked): (f32, Option<String>, bool) = tx
                 .query_row(
                     "SELECT best_quality, best_face_path, avatar_locked FROM clusters WHERE id=?1",
                     params![old_cid],
@@ -632,14 +636,13 @@ impl StrangerIndex {
             } else {
                 (remaining[0].1, remaining[0].2.clone())
             };
-            self.conn
-                .execute(
-                    "UPDATE clusters SET centroid=?1, best_quality=?2, best_face_path=?3 WHERE id=?4",
-                    params![vec_to_blob(&centroid), best_q, best_path, old_cid],
-                )
-                .map_err(e2s)?;
+            tx.execute(
+                "UPDATE clusters SET centroid=?1, best_quality=?2, best_face_path=?3 WHERE id=?4",
+                params![vec_to_blob(&centroid), best_q, best_path, old_cid],
+            )
+            .map_err(e2s)?;
         }
-        let _ = old_pid;
+        tx.commit().map_err(e2s)?;
         Ok(new_cid)
     }
 
@@ -752,6 +755,36 @@ impl StrangerIndex {
         let n = merge_person_into(&tx, source_person_id, source_cluster_id, target_person_id, target_cluster_id)?;
         tx.commit().map_err(e2s)?;
         Ok(n)
+    }
+
+    /// 把已忽略/已拉黑/已命名人物恢复为待辨认：person 级置 `kind='stranger', name=NULL`（不影响其它簇归属）。
+    pub fn restore_person(&mut self, person_id: i64) -> Result<(), String> {
+        let n = self
+            .conn
+            .execute("UPDATE persons SET kind='stranger', name=NULL WHERE id=?1", params![person_id])
+            .map_err(e2s)?;
+        if n == 0 {
+            return Err(format!("person {person_id} not found"));
+        }
+        Ok(())
+    }
+
+    /// 查询 cluster 所属 person 的非空 trim 后名字；未命名或查询失败返回 None。
+    pub fn person_name_by_cluster(&self, cluster_id: i64) -> Option<String> {
+        self.conn
+            .query_row(
+                "SELECT p.name FROM persons p JOIN clusters c ON c.person_id = p.id WHERE c.id=?1",
+                params![cluster_id],
+                |r| r.get::<_, Option<String>>(0),
+            )
+            .optional()
+            .ok()
+            .flatten()
+            .flatten()
+            .and_then(|s| {
+                let t = s.trim().to_string();
+                if t.is_empty() { None } else { Some(t) }
+            })
     }
 
     pub fn person_kind(&self, person_id: i64) -> Option<String> {
@@ -911,5 +944,124 @@ mod tests {
         idx.merge_person_into(s_a.person_id, s_a.cluster_id, d_b.person_id, d_b.cluster_id).unwrap();
         let face2: Option<String> = idx.conn.query_row("SELECT best_face_path FROM clusters WHERE id=?1", params![d_b.cluster_id], |r| r.get(0)).unwrap();
         assert_eq!(face2.as_deref(), Some("src-best.jpg"), "目标空头像时取源头像");
+    }
+
+    fn t5_split_tables_snapshot(idx: &StrangerIndex) -> (Vec<(i64, String, Option<String>)>, Vec<(i64, i64)>, Vec<(i64, i64, Option<i64>)>, Vec<(i64, i64)>) {
+        let persons = {
+            let mut s = idx.conn.prepare("SELECT id, kind, name FROM persons ORDER BY id").unwrap();
+            let rows = s.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<String>>(2)?))).unwrap();
+            rows.map(|r| r.unwrap()).collect()
+        };
+        let clusters = {
+            let mut s = idx.conn.prepare("SELECT id, person_id FROM clusters ORDER BY id").unwrap();
+            let rows = s.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))).unwrap();
+            rows.map(|r| r.unwrap()).collect()
+        };
+        let embs = {
+            let mut s = idx.conn.prepare("SELECT id, person_id, cluster_id FROM embeddings ORDER BY id").unwrap();
+            let rows = s.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, Option<i64>>(2)?))).unwrap();
+            rows.map(|r| r.unwrap()).collect()
+        };
+        let reps = {
+            let mut s = idx.conn.prepare("SELECT cluster_id, idx FROM cluster_reps ORDER BY cluster_id, idx").unwrap();
+            let rows = s.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))).unwrap();
+            rows.map(|r| r.unwrap()).collect()
+        };
+        (persons, clusters, embs, reps)
+    }
+
+    #[test]
+    fn t5_fix1_split_failure_rolls_back_all_db_writes() {
+        let mut idx = StrangerIndex::open_in_memory(test_cfg()).unwrap();
+        let u1 = idx.observe(&emb(70, 0.0), meta(0.8, "a.jpg"), 1000).unwrap();
+        let u2 = idx.observe(&emb(70, 0.02), meta(0.9, "b.jpg"), 10_000).unwrap();
+        assert_eq!(u1.cluster_id, u2.cluster_id, "两条向量应在同一簇");
+        let emb_ids: Vec<i64> = {
+            let mut s = idx.conn.prepare("SELECT id FROM embeddings WHERE cluster_id=?1 ORDER BY id").unwrap();
+            let rows = s.query_map(params![u1.cluster_id], |r| r.get(0)).unwrap();
+            rows.map(|r| r.unwrap()).collect()
+        };
+        let before = t5_split_tables_snapshot(&idx);
+
+        // 在 split 已完成新建 person/cluster/reps 与 embeddings 迁移之后才触发的 UPDATE clusters 制造失败
+        idx.conn.execute_batch("CREATE TRIGGER t5_fail_split_mid BEFORE UPDATE ON clusters BEGIN SELECT RAISE(FAIL, 'forced split failure'); END;").unwrap();
+        let res = idx.split(emb_ids[0]);
+        assert!(res.is_err(), "trigger 制造中途失败时 split 必须返回 Err");
+        let after = t5_split_tables_snapshot(&idx);
+        assert_eq!(after, before, "非原子 split 中途失败不得留下部分 DB 变更（含新建临时 person/cluster）");
+
+        // 失败回滚后无残留状态，DROP trigger 后再次 split 应正常成功
+        idx.conn.execute_batch("DROP TRIGGER t5_fail_split_mid").unwrap();
+        let new_cid = idx.split(emb_ids[0]).unwrap();
+        assert!(new_cid != u1.cluster_id);
+        let new_cid_db: i64 = idx.conn.query_row("SELECT cluster_id FROM embeddings WHERE id=?1", params![emb_ids[0]], |r| r.get(0)).unwrap();
+        assert_eq!(new_cid_db, new_cid);
+    }
+
+    #[test]
+    fn t5_split_deletes_orphan_person_when_last_cluster_removed() {
+        let mut idx = StrangerIndex::open_in_memory(test_cfg()).unwrap();
+        let u = idx.observe(&emb(50, 0.0), meta(0.8, "only.jpg"), 1000).unwrap();
+        let old_cid = u.cluster_id;
+        let old_pid = u.person_id;
+        let emb_id: i64 = idx.conn.query_row("SELECT id FROM embeddings WHERE cluster_id=?1 LIMIT 1", params![old_cid], |r| r.get(0)).unwrap();
+        idx.split(emb_id).unwrap();
+        let old_cluster_n: i64 = idx.conn.query_row("SELECT COUNT(*) FROM clusters WHERE id=?1", params![old_cid], |r| r.get(0)).unwrap();
+        assert_eq!(old_cluster_n, 0, "唯一向量拆走后旧空 cluster 删除");
+        let old_person_n: i64 = idx.conn.query_row("SELECT COUNT(*) FROM persons WHERE id=?1", params![old_pid], |r| r.get(0)).unwrap();
+        assert_eq!(old_person_n, 0, "唯一簇拆空后 0 簇孤儿 persons 行必须删除");
+        let total_persons: i64 = idx.conn.query_row("SELECT COUNT(*) FROM persons", [], |r| r.get(0)).unwrap();
+        assert_eq!(total_persons, 1, "只剩拆分产生的新 person，不留孤儿 person");
+    }
+
+    #[test]
+    fn t5_split_keeps_person_with_other_clusters() {
+        let mut idx = StrangerIndex::open_in_memory(test_cfg()).unwrap();
+        let u = idx.observe(&emb(61, 0.0), meta(0.8, "c1.jpg"), 1000).unwrap();
+        let pid = u.person_id;
+        let cid1 = u.cluster_id;
+        idx.conn.execute(
+            "INSERT INTO clusters(person_id, centroid, best_face_path, best_quality, first_seen, last_seen, hits, last_hit_at) VALUES(?1, ?2, NULL, 0.7, 500, 500, 1, 500)",
+            params![pid, vec_to_blob(&emb(62, 0.0))],
+        ).unwrap();
+        let cid2 = idx.conn.last_insert_rowid();
+        let emb_id: i64 = idx.conn.query_row("SELECT id FROM embeddings WHERE cluster_id=?1 LIMIT 1", params![cid1], |r| r.get(0)).unwrap();
+        idx.split(emb_id).unwrap();
+        let c1_n: i64 = idx.conn.query_row("SELECT COUNT(*) FROM clusters WHERE id=?1", params![cid1], |r| r.get(0)).unwrap();
+        assert_eq!(c1_n, 0);
+        let p_n: i64 = idx.conn.query_row("SELECT COUNT(*) FROM persons WHERE id=?1", params![pid], |r| r.get(0)).unwrap();
+        assert_eq!(p_n, 1, "该 person 仍有其它 cluster 时必须保留 person 行");
+        let c2_n: i64 = idx.conn.query_row("SELECT COUNT(*) FROM clusters WHERE id=?1 AND person_id=?2", params![cid2, pid], |r| r.get(0)).unwrap();
+        assert_eq!(c2_n, 1);
+    }
+
+    #[test]
+    fn t4_name_person_as_family_guest_restore_and_name_lookup() {
+        let mut idx = StrangerIndex::open_in_memory(test_cfg()).unwrap();
+        let u1 = idx.observe(&emb(4, 0.0), meta(0.8, "a.jpg"), 1000).unwrap();
+        let pid = u1.person_id;
+        let cid = u1.cluster_id;
+
+        assert!(idx.name_person_as(pid, "family", "妈妈").is_ok());
+        assert_eq!(idx.person_kind(pid).as_deref(), Some("family"));
+        assert_eq!(idx.person_name_by_cluster(cid).as_deref(), Some("妈妈"));
+
+        assert!(idx.name_person_as(pid, "guest", " 访客乙 ").is_ok());
+        assert_eq!(idx.person_kind(pid).as_deref(), Some("guest"));
+        assert_eq!(idx.person_name_by_cluster(cid).as_deref(), Some("访客乙"));
+
+        assert!(idx.name_person_as(pid, "alien", "外星").is_err(), "alien 必须拒绝");
+        assert_eq!(idx.person_kind(pid).as_deref(), Some("guest"), "非法 kind 失败不得改 DB");
+
+        idx.ignore_person(pid).unwrap();
+        assert_eq!(idx.person_kind(pid).as_deref(), Some("ignored"));
+        idx.restore_person(pid).expect("restore ignored person");
+        assert_eq!(idx.person_kind(pid).as_deref(), Some("stranger"));
+        assert_eq!(idx.person_name_by_cluster(cid), None, "restore 后 name=NULL 返回 None");
+
+        idx.block_person(pid).unwrap();
+        idx.restore_person(pid).expect("restore blocked person");
+        assert_eq!(idx.person_kind(pid).as_deref(), Some("stranger"));
+        assert!(idx.restore_person(999_999).is_err(), "不存在 person id 返回 Err");
     }
 }
